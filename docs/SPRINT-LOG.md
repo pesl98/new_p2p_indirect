@@ -89,7 +89,7 @@ These merged feature PRs are context, not part of the daily program. The log bel
 | — | 2026-11-29 | Dependabot: lucide-react 1.80.0 in the client | [#108](https://github.com/pesl98/new_p2p_indirect/pull/108) | Bump lucide-react from 1.75.0 to 1.80.0 in /client | `bf3ce9f50a828e080381522d8a02035668dd6fd8` | merged |
 | — | 2026-11-29 | Dependabot: @node-saml/node-saml 5.2.0 | [#112](https://github.com/pesl98/new_p2p_indirect/pull/112) | Bump @node-saml/node-saml from 5.1.0 to 5.2.0 | `641f71426b2d2f9cf1ea1ef368353f0000e3f429` | merged |
 | — | 2026-11-29 | Dependabot: ai 7.0.181 | [#110](https://github.com/pesl98/new_p2p_indirect/pull/110) | Bump ai from 7.0.140 to 7.0.181 | `0d8ebaabdc253c672cd542566f4cfdc1217dabd7` | merged |
-| — | 2026-11-29 | Per-environment secrets in `vercel:customer`: separate Production and Preview values, sensitive flag, `PROCUREFLOW_TENANT` on both | [#113](https://github.com/pesl98/new_p2p_indirect/pull/113) | Deploy 1 §3.1: per-environment Vercel secrets | | open |
+| — | 2026-11-29 | Per-environment secrets in `vercel:customer`: separate Production and Preview values, sensitive flag, `PROCUREFLOW_TENANT` on both | [#113](https://github.com/pesl98/new_p2p_indirect/pull/113) | Deploy 1 §3.1: per-environment Vercel secrets | `89cee42b7cf63d7ae93665723bfb9affcbf092ad` | merged |
 
 ## Sprint 1 — Full authorization rewrite
 
@@ -891,7 +891,9 @@ No new required deployment environment variable. No production database, Vercel 
 
 **PR:** https://github.com/pesl98/new_p2p_indirect/pull/113 (#113).
 
-**Status:** open.
+**Merge SHA:** `89cee42b7cf63d7ae93665723bfb9affcbf092ad` (squash-merged 2026-11-29).
+
+**Status:** merged.
 
 ### What changed
 
