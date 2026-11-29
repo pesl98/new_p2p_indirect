@@ -1,35 +1,115 @@
 /**
- * Ensure a per-customer Vercel project exists, link this checkout, push Turso +
- * session env, redeploy, and wait until that Production deployment is Ready.
+ * Ensure a per-customer Vercel project exists, link this checkout, write
+ * per-environment secrets, redeploy, and wait until that Production deployment
+ * is Ready.
  *
- * Isolation stays one Turso DB + one Vercel project per customer (not org_id).
- * Does not create a Turso database, migrate, seed, or set DEMO_PERSONA_SWITCHER.
- * Secrets must already be in the shell — this command never invents them.
- * Does not connect GitHub auto-deploy (laptop vercel deploy / redeploy only).
+ * Isolation stays one Turso group + one production DB + one preview DB + one
+ * Vercel project per customer (not org_id). Does not create a Turso database,
+ * migrate, seed, or set DEMO_PERSONA_SWITCHER. Does not connect GitHub
+ * auto-deploy (laptop vercel deploy / redeploy only).
+ *
+ * Production and Preview do not share a secret. Production Turso URL and token
+ * come from the production database. Preview URL and token come from
+ * `<db>-preview`. SESSION_SECRET is minted independently for each environment
+ * (at least 32 characters). PROCUREFLOW_TENANT is the slug on both, and it is
+ * not a secret. Secret values are written with `vercel env add --sensitive`.
+ * A key that is already set is left untouched unless --rotate is passed.
+ * A shell that holds another customer's Turso URL or an unlabeled secret is
+ * refused before any Turso or Vercel process starts.
  *
  * Ready wait uses `vercel inspect <url-or-id> --json` (confirmed on Vercel CLI
  * 59.25.4). The CLI also has `inspect --wait`, but this command polls so the
  * timeout, sleep, and Ready/ERROR/CANCELED handling stay in-process and testable.
+ * `--sensitive` is the Vercel CLI flag that stores the variable as Sensitive
+ * (confirmed on Vercel CLI 59.x `vercel env add --help`).
  *
- *   npm run turso:customer -- --slug acme --apply   # first: print exports
+ *   npm run turso:customer -- --slug acme --apply   # first: print production exports
  *   npm run vercel:customer -- --slug acme
  *   npm run vercel:customer -- --slug acme --apply
  */
 
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { reusedSessionSecretError } from './auth.js';
-import { customerShellGuardError, SECRET_SLUG_ENV, SHELL_VALUE_KEYS } from './customerShellGuard.js';
+import { MIN_SESSION_SECRET_LENGTH, reusedSessionSecretError } from './auth.js';
+import {
+  customerShellGuardError,
+  previewDatabaseName,
+  SECRET_SLUG_ENV,
+  SHELL_VALUE_KEYS,
+  urlNamesDatabase
+} from './customerShellGuard.js';
+import { sameDatabaseHost } from './dbConfig.js';
 import { redactTursoUrl } from './provision.js';
 
+/** Production shell keys turso:customer still mints. Not the Preview Vercel set. */
 export const CUSTOMER_ENV_KEYS = Object.freeze([
   'TURSO_DATABASE_URL',
   'TURSO_AUTH_TOKEN',
   'SESSION_SECRET'
 ]);
 
+export const TENANT_ENV_KEY = 'PROCUREFLOW_TENANT';
+
 export const VERCEL_ENV_TARGETS = Object.freeze(['production', 'preview']);
+
+/**
+ * Deploy 1 §3.1 values this command writes. Preview does not receive the
+ * production Turso URL or token. PROCUREFLOW_TENANT is plain config.
+ * PORTAL_TOKEN_SECRET, CRON_SECRET, and WEBHOOK_SIGNING_SECRET stay operator-set;
+ * offboard still removes them when they are present.
+ */
+export const CUSTOMER_ENV_BINDINGS = Object.freeze([
+  Object.freeze({
+    key: 'TURSO_DATABASE_URL',
+    target: 'production',
+    sensitive: true,
+    kind: 'production-url'
+  }),
+  Object.freeze({
+    key: 'TURSO_AUTH_TOKEN',
+    target: 'production',
+    sensitive: true,
+    kind: 'production-token'
+  }),
+  Object.freeze({
+    key: 'SESSION_SECRET',
+    target: 'production',
+    sensitive: true,
+    kind: 'session-production'
+  }),
+  Object.freeze({
+    key: TENANT_ENV_KEY,
+    target: 'production',
+    sensitive: false,
+    kind: 'tenant'
+  }),
+  Object.freeze({
+    key: 'TURSO_PREVIEW_DATABASE_URL',
+    target: 'preview',
+    sensitive: true,
+    kind: 'preview-url'
+  }),
+  Object.freeze({
+    key: 'TURSO_PREVIEW_AUTH_TOKEN',
+    target: 'preview',
+    sensitive: true,
+    kind: 'preview-token'
+  }),
+  Object.freeze({
+    key: 'SESSION_SECRET',
+    target: 'preview',
+    sensitive: true,
+    kind: 'session-preview'
+  }),
+  Object.freeze({
+    key: TENANT_ENV_KEY,
+    target: 'preview',
+    sensitive: false,
+    kind: 'tenant'
+  })
+]);
 
 export const DEMO_PERSONA_SWITCHER_KEY = 'DEMO_PERSONA_SWITCHER';
 
@@ -83,14 +163,16 @@ Usage:
   --dry-run             Print the operator checklist + exact commands (default).
                         Exit 0. Never calls Vercel. No network required.
   --apply               Ensure the Vercel project exists and this directory is
-                        linked, then set the three env vars on Production and
-                        Preview when they are not already there, redeploy, and
-                        wait until that Production deployment is Ready
+                        linked, then set per-environment env on Production and
+                        Preview when each name is not already there, redeploy,
+                        and wait until that Production deployment is Ready
                         (vercel inspect <url-or-id> --json). Requires the Vercel
-                        CLI and vercel login. Uses the CLI's current team
-                        (vercel switch if you have more than one). Default wait
-                        is ${DEFAULT_VERCEL_READY_TIMEOUT_MS} ms (override with
-                        VERCEL_READY_TIMEOUT_MS). Exits non-zero on timeout,
+                        CLI and vercel login. Reads the preview database with
+                        the Turso CLI when this shell does not already hold
+                        that database's URL and token. Uses the CLI's current
+                        team (vercel switch if you have more than one). Default
+                        wait is ${DEFAULT_VERCEL_READY_TIMEOUT_MS} ms (override
+                        with VERCEL_READY_TIMEOUT_MS). Exits non-zero on timeout,
                         ERROR, or CANCELED.
   --rotate              Pass --force to vercel env add so an existing key is
                         replaced. Without --rotate, a key that is already
@@ -98,25 +180,32 @@ Usage:
                         vercel env ls. Values are not read and are not printed.
   --help, -h            Show this help
 
-Required shell env (same values that will go to Vercel; never invented):
-  TURSO_DATABASE_URL
-  TURSO_AUTH_TOKEN
-  SESSION_SECRET        At least 32 characters. A shorter value is refused
-                        and is not printed. Generate: openssl rand -hex 32
-  ${SECRET_SLUG_ENV}    Required when this shell already holds TURSO_AUTH_TOKEN,
-                        TURSO_PREVIEW_AUTH_TOKEN, SESSION_SECRET,
-                        PORTAL_TOKEN_SECRET, CRON_SECRET, or
-                        WEBHOOK_SIGNING_SECRET. Must equal --slug. Not written
-                        to Vercel. Not a secret.
+Per environment (secrets are not copied from Production to Preview):
+  Production  TURSO_DATABASE_URL, TURSO_AUTH_TOKEN, SESSION_SECRET
+              (vercel env add --sensitive)
+              ${TENANT_ENV_KEY}=<slug> (plain; no --sensitive)
+  Preview     TURSO_PREVIEW_DATABASE_URL, TURSO_PREVIEW_AUTH_TOKEN,
+              SESSION_SECRET (vercel env add --sensitive; minted separately,
+              >= ${MIN_SESSION_SECRET_LENGTH} characters)
+              ${TENANT_ENV_KEY}=<slug> (plain; no --sensitive)
+  SESSION_SECRET is minted independently for each environment. A shell
+  SESSION_SECRET that is already set and at least ${MIN_SESSION_SECRET_LENGTH} characters
+  is used for Production only. Preview always gets a different value.
+  A shorter shell SESSION_SECRET is refused and is not printed.
+  Generate: openssl rand -hex 32
 
-Shell guard (before any Vercel process): TURSO_DATABASE_URL must name
-the database from --db, or procureflow-<slug> (host <database> or
-<database>-<org>). TURSO_PREVIEW_DATABASE_URL, when set, must name that
+Shell guard (before any Turso or Vercel process): TURSO_DATABASE_URL, when
+set, must name the database from --db, or procureflow-<slug> (host <database>
+or <database>-<org>). TURSO_PREVIEW_DATABASE_URL, when set, must name that
 database plus -preview.
 A host such as procureflow-beta with --slug acme exits non-zero. The message
 names the variable and the slug and does not print the value.
+${SECRET_SLUG_ENV} is required when this shell already holds TURSO_AUTH_TOKEN,
+TURSO_PREVIEW_AUTH_TOKEN, SESSION_SECRET, PORTAL_TOKEN_SECRET, CRON_SECRET, or
+WEBHOOK_SIGNING_SECRET. It must equal --slug. It is not written to Vercel.
 
 Does not create a Turso database, migrate, seed, or set DEMO_PERSONA_SWITCHER.
+Dry-run does not mint secrets and does not call Vercel or Turso.
 
 Project ensure (before env, on --apply):
   vercel project add procureflow-<slug>
@@ -267,15 +356,159 @@ export function parseVercelCustomerArgs(argv = []) {
   };
 }
 
-export function envAddArgv(key, target, { rotate = false } = {}) {
+export function envAddArgv(key, target, { rotate = false, sensitive = false } = {}) {
   const argv = ['env', 'add', key, target, '--yes'];
+  if (sensitive) argv.push('--sensitive');
   if (rotate) argv.push('--force');
   return argv;
 }
 
-export function envAddDisplayCommand(key, target, { rotate = false } = {}) {
-  const force = rotate ? ' --force' : '';
-  return `printf '%s' "$${key}" | vercel env add ${key} ${target} --yes${force}`;
+export function envAddDisplayCommand(key, target, {
+  rotate = false,
+  sensitive = false,
+  source = null
+} = {}) {
+  const flags = `${sensitive ? ' --sensitive' : ''}${rotate ? ' --force' : ''}`;
+  const shown = source || `"$${key}"`;
+  return `printf '%s' ${shown} | vercel env add ${key} ${target} --yes${flags}`;
+}
+
+export function tursoShowUrlArgv(dbName) {
+  return ['db', 'show', dbName, '--url'];
+}
+
+export function tursoTokensCreateArgv(dbName) {
+  return ['db', 'tokens', 'create', dbName];
+}
+
+/** URL from `turso db show <db> --url`. Does not return the raw stdout. */
+export function parseTursoCliUrl(stdout) {
+  const text = asTrimmed(stdout);
+  if (!text) return null;
+  const match = text.match(/libsql:\/\/[^\s"'`]+/i)
+    || text.match(/https:\/\/[^\s"'`]+/i);
+  if (!match) return null;
+  return match[0].replace(/[.,;]+$/, '');
+}
+
+/** Token from `turso db tokens create`. Does not return surrounding text. */
+export function parseTursoCliToken(stdout) {
+  const text = asTrimmed(stdout);
+  if (!text) return null;
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].replace(/^["']|["']$/g, '');
+    if (!line || /\s/.test(line)) continue;
+    if (line.startsWith('eyJ') || line.length >= 20) return line;
+  }
+  return null;
+}
+
+/**
+ * Production keeps a labeled shell SESSION_SECRET when one is already set.
+ * Preview is always a new value, and it is never that production secret.
+ * Each value is at least 32 characters. The values are not printed.
+ */
+export function mintSessionSecrets({
+  productionExisting = '',
+  randomBytesFn = randomBytes
+} = {}) {
+  const existing = asTrimmed(productionExisting);
+  const production = existing.length >= MIN_SESSION_SECRET_LENGTH
+    ? existing
+    : randomBytesFn(32).toString('hex');
+  if (production.length < MIN_SESSION_SECRET_LENGTH) {
+    return {
+      ok: false,
+      message: 'Could not mint a production SESSION_SECRET of at least '
+        + `${MIN_SESSION_SECRET_LENGTH} characters. Nothing was written.`
+    };
+  }
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const preview = randomBytesFn(32).toString('hex');
+    if (preview.length >= MIN_SESSION_SECRET_LENGTH && preview !== production) {
+      return { ok: true, production, preview };
+    }
+  }
+  return {
+    ok: false,
+    message: 'Could not mint a preview SESSION_SECRET distinct from production. '
+      + 'Nothing was written.'
+  };
+}
+
+/**
+ * Pair Production and Preview values. Refuses a preview URL, token, or
+ * SESSION_SECRET that equals the production one. Does not print the values.
+ */
+export function assignPerEnvironmentSecrets({
+  slug,
+  productionUrl,
+  productionToken,
+  previewUrl,
+  previewToken,
+  productionSession,
+  previewSession
+} = {}) {
+  const problems = [];
+  if (!asTrimmed(productionUrl) || !asTrimmed(productionToken)) {
+    problems.push('Production Turso URL and token are both required.');
+  }
+  if (!asTrimmed(previewUrl) || !asTrimmed(previewToken)) {
+    problems.push('Preview Turso URL and token are both required.');
+  }
+  if (asTrimmed(productionSession).length < MIN_SESSION_SECRET_LENGTH) {
+    problems.push(
+      `Production SESSION_SECRET must be at least ${MIN_SESSION_SECRET_LENGTH} characters.`
+    );
+  }
+  if (asTrimmed(previewSession).length < MIN_SESSION_SECRET_LENGTH) {
+    problems.push(
+      `Preview SESSION_SECRET must be at least ${MIN_SESSION_SECRET_LENGTH} characters.`
+    );
+  }
+  if (
+    asTrimmed(productionSession)
+    && asTrimmed(productionSession) === asTrimmed(previewSession)
+  ) {
+    problems.push('Preview SESSION_SECRET matches the production SESSION_SECRET.');
+  }
+  if (
+    asTrimmed(productionToken)
+    && asTrimmed(productionToken) === asTrimmed(previewToken)
+  ) {
+    problems.push('Preview auth token matches the production auth token.');
+  }
+  if (
+    asTrimmed(productionUrl)
+    && asTrimmed(previewUrl)
+    && sameDatabaseHost(productionUrl, previewUrl)
+  ) {
+    problems.push('Preview database URL names the same host as the production database.');
+  }
+  if (problems.length) {
+    return {
+      ok: false,
+      message: `${problems.join(' ')} No environment variable was written. Values were not printed.`
+    };
+  }
+  const tenant = asTrimmed(slug);
+  const byKind = {
+    'production-url': productionUrl,
+    'production-token': productionToken,
+    'session-production': productionSession,
+    'preview-url': previewUrl,
+    'preview-token': previewToken,
+    'session-preview': previewSession,
+    tenant
+  };
+  return {
+    ok: true,
+    bindings: CUSTOMER_ENV_BINDINGS.map((binding) => ({
+      ...binding,
+      value: byKind[binding.kind]
+    }))
+  };
 }
 
 /** Names only. Do not pass a flag that asks the CLI to print values. */
@@ -462,7 +695,8 @@ export function formatDeploymentWaitFailure({
   timedOut,
   timeoutMs,
   inspect,
-  env = process.env
+  env = process.env,
+  extraValues = []
 } = {}) {
   const ref = deploymentRef || '(unknown deployment)';
   if (timedOut) {
@@ -486,7 +720,8 @@ export function formatDeploymentWaitFailure({
   }
   const detail = redactSecrets(
     asTrimmed(inspect?.stderr || inspect?.stdout || ''),
-    env
+    env,
+    extraValues
   );
   const snippet = detail
     ? detail.split('\n').slice(0, 8).join('\n')
@@ -737,13 +972,20 @@ export function parseDeploymentTarget(stdout) {
   return null;
 }
 
-export function redactSecrets(text, env = process.env) {
+export function redactSecrets(text, env = process.env, extraValues = []) {
   let out = String(text || '');
   for (const key of SHELL_VALUE_KEYS) {
     const val = asTrimmed(env[key]);
     if (val.length >= 4) {
       out = out.split(val).join(`$${key}`);
     }
+  }
+  const extras = [...extraValues]
+    .map((value) => asTrimmed(value))
+    .filter((value) => value.length >= 4)
+    .sort((left, right) => right.length - left.length);
+  for (const value of extras) {
+    if (out.includes(value)) out = out.split(value).join('[redacted]');
   }
   return out;
 }
@@ -753,9 +995,15 @@ export function describeReadyEnv(env = process.env) {
   const url = asTrimmed(env.TURSO_DATABASE_URL);
   const token = asTrimmed(env.TURSO_AUTH_TOKEN);
   const secret = asTrimmed(env.SESSION_SECRET);
-  lines.push(`  TURSO_DATABASE_URL     set  ${redactTursoUrl(url) || '(set)'}`);
-  lines.push(`  TURSO_AUTH_TOKEN       set  (length ${token.length}, not printed)`);
-  lines.push(`  SESSION_SECRET         set  (length ${secret.length}, not printed)`);
+  lines.push(url
+    ? `  TURSO_DATABASE_URL     set  ${redactTursoUrl(url) || '(set)'}`
+    : '  TURSO_DATABASE_URL     unset (read from the production database on --apply)');
+  lines.push(token
+    ? `  TURSO_AUTH_TOKEN       set  (length ${token.length}, not printed)`
+    : '  TURSO_AUTH_TOKEN       unset (minted from the production database on --apply)');
+  lines.push(secret
+    ? `  SESSION_SECRET         set  (length ${secret.length}, not printed; Production only)`
+    : '  SESSION_SECRET         unset (minted separately for Production and Preview on --apply)');
   const slugLabel = asTrimmed(env[SECRET_SLUG_ENV]);
   const slugShown = slugLabel && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(slugLabel) && slugLabel.length <= 48
     ? slugLabel.toLowerCase()
@@ -771,20 +1019,64 @@ export function describeReadyEnv(env = process.env) {
   return lines.join('\n');
 }
 
-export function buildApplyPlan({ slug, projectName, rotate = false }) {
-  const envCommands = [];
-  for (const key of CUSTOMER_ENV_KEYS) {
-    for (const target of VERCEL_ENV_TARGETS) {
-      envCommands.push({
-        kind: 'env-upsert',
-        key,
-        target,
-        argv: envAddArgv(key, target, { rotate }),
-        stdinFromEnv: key,
-        display: envAddDisplayCommand(key, target, { rotate })
-      });
-    }
+function bindingSource(binding, { slug, dbName, previewDb }) {
+  if (binding.kind === 'tenant') return `'${slug}'`;
+  if (binding.kind === 'session-preview') return '"<minted preview SESSION_SECRET>"';
+  if (binding.kind === 'session-production') return '"$SESSION_SECRET"';
+  if (binding.kind === 'preview-url') return `"$(turso db show ${previewDb} --url)"`;
+  if (binding.kind === 'preview-token') return `"$(turso db tokens create ${previewDb})"`;
+  if (binding.kind === 'production-url') {
+    return `"$TURSO_DATABASE_URL or turso db show ${dbName} --url"`;
   }
+  return `"$TURSO_AUTH_TOKEN or turso db tokens create ${dbName}"`;
+}
+
+function bindingChecklist(binding, { slug, previewDb }) {
+  if (binding.kind === 'tenant') {
+    return `  [ ] Set ${TENANT_ENV_KEY}=${slug} on ${binding.target} (plain config, both environments)`;
+  }
+  if (binding.kind === 'session-production') {
+    return '  [ ] Set SESSION_SECRET on production (sensitive; minted for production, at least 32 characters)';
+  }
+  if (binding.kind === 'session-preview') {
+    return '  [ ] Set SESSION_SECRET on preview (sensitive; a different mint, at least 32 characters, not the production secret)';
+  }
+  if (binding.kind === 'preview-url') {
+    return `  [ ] Set TURSO_PREVIEW_DATABASE_URL on preview (sensitive; turso db show ${previewDb} --url, not the production URL)`;
+  }
+  if (binding.kind === 'preview-token') {
+    return `  [ ] Set TURSO_PREVIEW_AUTH_TOKEN on preview (sensitive; turso db tokens create ${previewDb}, not the production token)`;
+  }
+  if (binding.kind === 'production-url') {
+    return '  [ ] Set TURSO_DATABASE_URL on production (sensitive; production database only, not copied to Preview)';
+  }
+  return '  [ ] Set TURSO_AUTH_TOKEN on production (sensitive; production database token only, not copied to Preview)';
+}
+
+export function buildApplyPlan({
+  slug,
+  projectName,
+  dbName = null,
+  rotate = false
+} = {}) {
+  const database = dbName || defaultProjectName(slug);
+  const previewDb = previewDatabaseName(database);
+  const envCommands = CUSTOMER_ENV_BINDINGS.map((binding) => ({
+    kind: 'env-upsert',
+    key: binding.key,
+    target: binding.target,
+    sensitive: binding.sensitive,
+    bindingKind: binding.kind,
+    argv: envAddArgv(binding.key, binding.target, {
+      rotate,
+      sensitive: binding.sensitive
+    }),
+    display: envAddDisplayCommand(binding.key, binding.target, {
+      rotate,
+      sensitive: binding.sensitive,
+      source: bindingSource(binding, { slug, dbName: database, previewDb })
+    })
+  }));
   const listEnv = rotate
     ? []
     : VERCEL_ENV_TARGETS.map((target) => ({
@@ -794,12 +1086,18 @@ export function buildApplyPlan({ slug, projectName, rotate = false }) {
   return {
     slug,
     projectName,
+    dbName: database,
+    previewDb,
     baseUrl: suggestedBaseUrl(projectName),
     whoami: { argv: whoamiArgv(), display: 'vercel whoami' },
     ensureCommands: plannedEnsureCommands(projectName),
     rotate: Boolean(rotate),
     listEnv,
     envCommands,
+    checklist: CUSTOMER_ENV_BINDINGS.map((binding) => bindingChecklist(binding, {
+      slug,
+      previewDb
+    })),
     listProduction: {
       argv: listProductionArgv(),
       display: 'vercel ls --environment production'
@@ -815,27 +1113,29 @@ export function buildApplyPlan({ slug, projectName, rotate = false }) {
 export function formatDryRunReport({
   slug,
   projectName,
+  dbName = null,
   env = process.env,
   rotate = false
 } = {}) {
-  const plan = buildApplyPlan({ slug, projectName, rotate });
+  const plan = buildApplyPlan({ slug, projectName, dbName, rotate });
   const lines = [
     'ProcureFlow Vercel customer env (dry-run — no Vercel mutation)',
     '',
     `Customer slug:  ${slug}`,
     `Project name:   ${projectName}`,
+    `Production DB:  ${plan.dbName}`,
+    `Preview DB:     ${plan.previewDb}`,
     `Suggested URL:  ${plan.baseUrl}`,
     '',
-    'Shell env (values not printed, not invented):',
+    'Shell env (values not printed). Missing Turso values are read on --apply.',
+    'SESSION_SECRET is minted per environment on --apply. Dry-run does not mint.',
     describeReadyEnv(env),
     '',
-    'Checklist (Production + Preview):',
+    'Checklist (separate Production and Preview secrets):',
     `  [ ] Ensure project ${projectName} (create if missing; reuse if it exists)`,
     `  [ ] Link this directory to ${projectName} (skip if already linked to that name)`,
     '  [ ] Stop if this directory is linked to a different project (do not retarget)',
-    ...CUSTOMER_ENV_KEYS.flatMap((key) => VERCEL_ENV_TARGETS.map(
-      (target) => `  [ ] Set ${key} on ${target} if absent`
-    )),
+    ...plan.checklist,
     rotate
       ? '  [ ] --rotate: replace keys that are already set (vercel env add --force)'
       : '  [ ] Leave a key that is already set untouched (pass --rotate to replace it)',
@@ -843,7 +1143,7 @@ export function formatDryRunReport({
     '  [ ] Redeploy so env takes effect',
     '  [ ] Wait until that Production deployment is Ready',
     '',
-    'Commands that --apply would run (secrets stay in the shell / stdin, never argv):',
+    'Commands that --apply would run (secret values stay on stdin, never argv):',
     `  ${plan.whoami.display}`,
     ...plan.ensureCommands.flatMap((cmd) => (
       cmd.note ? [`  ${cmd.display}`, `    (${cmd.note})`] : [`  ${cmd.display}`]
@@ -878,11 +1178,12 @@ export function formatApplyReport({
   const url = baseUrl || suggestedBaseUrl(projectName);
   let envLine;
   if (!skippedKeys.length) {
-    envLine = `Production+Preview env set: ${CUSTOMER_ENV_KEYS.join(', ')}`;
+    envLine = 'Production and Preview env set with separate secrets. '
+      + `${TENANT_ENV_KEY} is the slug on both.`;
   } else if (!wroteEnv) {
-    envLine = 'Production+Preview env left untouched (already set). Pass --rotate to replace.';
+    envLine = 'Production and Preview env left untouched (already set). Pass --rotate to replace.';
   } else {
-    envLine = 'Production+Preview env set where missing; already-present keys were left untouched. Pass --rotate to replace.';
+    envLine = 'Production and Preview env set where missing; already-present keys were left untouched. Pass --rotate to replace.';
   }
   const lines = [
     'ProcureFlow Vercel customer env applied',
@@ -988,9 +1289,80 @@ async function runVercelCommand(args, {
   });
 }
 
-function printCommandOutput(stream, text, env) {
-  const redacted = redactSecrets(asTrimmed(text), env);
+function printCommandOutput(stream, text, env, extraValues = []) {
+  const redacted = redactSecrets(asTrimmed(text), env, extraValues);
   if (redacted) write(stream, `${redacted}\n`);
+}
+
+function shellPairUsable({
+  url,
+  token,
+  dbName,
+  forbidUrl = '',
+  forbidToken = ''
+}) {
+  if (!asTrimmed(url) || !asTrimmed(token)) return false;
+  if (!urlNamesDatabase(url, dbName)) return false;
+  if (forbidToken && token === forbidToken) return false;
+  if (forbidUrl && sameDatabaseHost(url, forbidUrl)) return false;
+  return true;
+}
+
+async function readTursoPair({
+  dbName,
+  runTurso,
+  forbidUrl = '',
+  forbidToken = ''
+}) {
+  const shown = await runTurso(tursoShowUrlArgv(dbName));
+  if (shown.code !== 0) {
+    return {
+      ok: false,
+      message: `Failed to read the URL for ${dbName} (turso db show --url, exit ${shown.code}). `
+        + 'No environment variable was written.',
+      stderr: shown.stderr || shown.stdout
+    };
+  }
+  const url = parseTursoCliUrl(shown.stdout);
+  if (!url || !urlNamesDatabase(url, dbName)) {
+    return {
+      ok: false,
+      message: `turso db show ${dbName} --url did not return a URL for that database. `
+        + 'No environment variable was written. The output was not printed.'
+    };
+  }
+  if (forbidUrl && sameDatabaseHost(url, forbidUrl)) {
+    return {
+      ok: false,
+      message: `The URL for ${dbName} names the same host as the other environment's database. `
+        + 'No environment variable was written. The URL was not printed.'
+    };
+  }
+  const created = await runTurso(tursoTokensCreateArgv(dbName));
+  if (created.code !== 0) {
+    return {
+      ok: false,
+      message: `Failed to mint a database token for ${dbName} (turso db tokens create, exit ${created.code}). `
+        + 'No environment variable was written.',
+      stderr: created.stderr || created.stdout
+    };
+  }
+  const token = parseTursoCliToken(created.stdout);
+  if (!token) {
+    return {
+      ok: false,
+      message: `turso db tokens create ${dbName} did not return a token. `
+        + 'No environment variable was written. The output was not printed.'
+    };
+  }
+  if (forbidToken && token === forbidToken) {
+    return {
+      ok: false,
+      message: `The token for ${dbName} matches the other environment's token. `
+        + 'No environment variable was written. The token was not printed.'
+    };
+  }
+  return { ok: true, url, token };
 }
 
 export async function ensureVercelProjectLink({
@@ -1082,7 +1454,8 @@ export async function runVercelCustomerCli({
   readFileSync = fs.readFileSync,
   sleep,
   now,
-  pollIntervalMs = DEFAULT_VERCEL_READY_POLL_MS
+  pollIntervalMs = DEFAULT_VERCEL_READY_POLL_MS,
+  randomBytesFn = randomBytes
 } = {}) {
   const args = parseVercelCustomerArgs(argv);
   if (args.help) {
@@ -1164,26 +1537,14 @@ export async function runVercelCustomerCli({
     return 1;
   }
 
-  const missing = missingCustomerEnvKeys(env);
-  if (missing.length) {
-    write(
-      stderr,
-      'Refusing to invent secrets. Export these in the shell first (same values that will go to Vercel):\n'
-        + missing.map((key) => `  ${key}`).join('\n')
-        + '\n\n'
-        + 'Mint them with:\n'
-        + `  npm run turso:customer -- --slug ${slug} --apply\n`
-        + 'Then re-run this command. Example (if you already have values):\n'
-        + `  export TURSO_DATABASE_URL="$(turso db show ${projectName} --url)"\n`
-        + `  export TURSO_AUTH_TOKEN="$(turso db tokens create ${projectName})"\n`
-        + '  export SESSION_SECRET="$(openssl rand -hex 32)"\n'
-        + `  export ${SECRET_SLUG_ENV}=${slug}\n`
-    );
-    return 1;
-  }
-
   if (!args.apply) {
-    write(stdout, formatDryRunReport({ slug, projectName, env, rotate: args.rotate }));
+    write(stdout, formatDryRunReport({
+      slug,
+      projectName,
+      dbName,
+      env,
+      rotate: args.rotate
+    }));
     return 0;
   }
 
@@ -1229,7 +1590,12 @@ export async function runVercelCustomerCli({
   });
   if (!ensured.ok) return ensured.code || 1;
 
-  const plan = buildApplyPlan({ slug, projectName, rotate: args.rotate });
+  const plan = buildApplyPlan({
+    slug,
+    projectName,
+    dbName,
+    rotate: args.rotate
+  });
   const presentByTarget = new Map();
   if (!args.rotate) {
     for (const target of VERCEL_ENV_TARGETS) {
@@ -1247,11 +1613,145 @@ export async function runVercelCustomerCli({
     }
   }
 
+  const willWrite = (key, target) => {
+    if (args.rotate) return true;
+    const present = presentByTarget.get(target);
+    return !(present && present.has(key));
+  };
+  const needsProductionCreds = willWrite('TURSO_DATABASE_URL', 'production')
+    || willWrite('TURSO_AUTH_TOKEN', 'production');
+  const needsPreviewUrl = willWrite('TURSO_PREVIEW_DATABASE_URL', 'preview');
+  const needsPreviewToken = willWrite('TURSO_PREVIEW_AUTH_TOKEN', 'preview');
+  const needsSession = willWrite('SESSION_SECRET', 'production')
+    || willWrite('SESSION_SECRET', 'preview');
+
+  const secretValues = [];
+  const noteSecret = (value) => {
+    const text = asTrimmed(value);
+    if (text.length >= 4) secretValues.push(text);
+  };
+  const tursoBin = asTrimmed(env.TURSO_CLI) || 'turso';
+  const runTurso = (commandArgs) => runProcess(tursoBin, commandArgs, {
+    spawnFn,
+    cwd,
+    env: childEnv
+  });
+
+  let productionUrl = asTrimmed(env.TURSO_DATABASE_URL);
+  let productionToken = asTrimmed(env.TURSO_AUTH_TOKEN);
+  if (needsProductionCreds && !shellPairUsable({
+    url: productionUrl,
+    token: productionToken,
+    dbName
+  })) {
+    const read = await readTursoPair({ dbName, runTurso });
+    if (!read.ok) {
+      write(stderr, `${read.message}\n`);
+      if (read.stderr) printCommandOutput(stderr, read.stderr, env, secretValues);
+      return 1;
+    }
+    productionUrl = read.url;
+    productionToken = read.token;
+  }
+  noteSecret(productionUrl);
+  noteSecret(productionToken);
+
+  let previewUrl = asTrimmed(env.TURSO_PREVIEW_DATABASE_URL);
+  let previewToken = asTrimmed(env.TURSO_PREVIEW_AUTH_TOKEN);
+  const previewDb = previewDatabaseName(dbName);
+  const previewShellOk = shellPairUsable({
+    url: previewUrl,
+    token: previewToken,
+    dbName: previewDb,
+    forbidUrl: productionUrl,
+    forbidToken: productionToken
+  });
+  if ((needsPreviewUrl || needsPreviewToken) && !previewShellOk) {
+    const read = await readTursoPair({
+      dbName: previewDb,
+      runTurso,
+      forbidUrl: productionUrl,
+      forbidToken: productionToken
+    });
+    if (!read.ok) {
+      write(stderr, `${read.message}\n`);
+      if (read.stderr) printCommandOutput(stderr, read.stderr, env, secretValues);
+      return 1;
+    }
+    previewUrl = read.url;
+    previewToken = read.token;
+  }
+  noteSecret(previewUrl);
+  noteSecret(previewToken);
+
+  let productionSession = asTrimmed(env.SESSION_SECRET);
+  let previewSession = '';
+  if (needsSession) {
+    const minted = mintSessionSecrets({
+      productionExisting: productionSession,
+      randomBytesFn
+    });
+    if (!minted.ok) {
+      write(stderr, `${minted.message}\n`);
+      return 1;
+    }
+    productionSession = minted.production;
+    previewSession = minted.preview;
+  }
+  noteSecret(productionSession);
+  noteSecret(previewSession);
+
+  const writingPreviewTurso = needsPreviewUrl || needsPreviewToken;
+  const writingProductionTurso = needsProductionCreds;
+  const writingPreviewSession = willWrite('SESSION_SECRET', 'preview');
+  const writingProductionSession = willWrite('SESSION_SECRET', 'production');
+  if (writingProductionTurso && (!productionUrl || !productionToken)) {
+    write(stderr, 'Production Turso URL and token are both required. No environment variable was written.\n');
+    return 1;
+  }
+  if (writingPreviewTurso && (!previewUrl || !previewToken)) {
+    write(stderr, 'Preview Turso URL and token are both required. No environment variable was written.\n');
+    return 1;
+  }
+  if (writingProductionSession && productionSession.length < MIN_SESSION_SECRET_LENGTH) {
+    write(stderr, `Production SESSION_SECRET must be at least ${MIN_SESSION_SECRET_LENGTH} characters. No environment variable was written.\n`);
+    return 1;
+  }
+  if (writingPreviewSession && previewSession.length < MIN_SESSION_SECRET_LENGTH) {
+    write(stderr, `Preview SESSION_SECRET must be at least ${MIN_SESSION_SECRET_LENGTH} characters. No environment variable was written.\n`);
+    return 1;
+  }
+  if (
+    writingPreviewSession
+    && productionSession
+    && previewSession === productionSession
+  ) {
+    write(stderr, 'Preview SESSION_SECRET matches the production SESSION_SECRET. No environment variable was written. Values were not printed.\n');
+    return 1;
+  }
+  if (writingPreviewTurso && productionToken && previewToken === productionToken) {
+    write(stderr, 'Preview auth token matches the production auth token. No environment variable was written. Values were not printed.\n');
+    return 1;
+  }
+  if (writingPreviewTurso && productionUrl && previewUrl && sameDatabaseHost(previewUrl, productionUrl)) {
+    write(stderr, 'Preview database URL names the same host as the production database. No environment variable was written. The URL was not printed.\n');
+    return 1;
+  }
+  const valueByCommand = new Map([
+    [`TURSO_DATABASE_URL\0production`, productionUrl],
+    [`TURSO_AUTH_TOKEN\0production`, productionToken],
+    [`SESSION_SECRET\0production`, productionSession],
+    [`${TENANT_ENV_KEY}\0production`, slug],
+    [`TURSO_PREVIEW_DATABASE_URL\0preview`, previewUrl],
+    [`TURSO_PREVIEW_AUTH_TOKEN\0preview`, previewToken],
+    [`SESSION_SECRET\0preview`, previewSession],
+    [`${TENANT_ENV_KEY}\0preview`, slug]
+  ]);
+
   const skippedKeys = [];
   let wroteEnv = false;
   for (const cmd of plan.envCommands) {
-    const present = presentByTarget.get(cmd.target);
-    if (present && present.has(cmd.key)) {
+    if (!willWrite(cmd.key, cmd.target)) {
       skippedKeys.push(`${cmd.key} on ${cmd.target}`);
       write(
         stdout,
@@ -1260,19 +1760,27 @@ export async function runVercelCustomerCli({
       );
       continue;
     }
-    const value = asTrimmed(env[cmd.stdinFromEnv]);
+    const value = asTrimmed(valueByCommand.get(`${cmd.key}\0${cmd.target}`));
+    if (!value) {
+      write(
+        stderr,
+        `Refusing to set ${cmd.key} on ${cmd.target} without a value. Nothing further was written.\n`
+      );
+      return 1;
+    }
+    noteSecret(cmd.sensitive ? value : '');
     write(stdout, `Setting ${cmd.key} on ${cmd.target}…\n`);
     const result = await runVercelCommand(cmd.argv, {
       ...runOpts,
       stdin: value
     });
-    printCommandOutput(stdout, result.stdout, env);
+    printCommandOutput(stdout, result.stdout, env, secretValues);
     if (result.code !== 0) {
       write(
         stderr,
         `Failed to set ${cmd.key} on ${cmd.target} (vercel exit ${result.code}).\n`
       );
-      printCommandOutput(stderr, result.stderr || result.stdout, env);
+      printCommandOutput(stderr, result.stderr || result.stdout, env, secretValues);
       return 1;
     }
     wroteEnv = true;
@@ -1280,10 +1788,10 @@ export async function runVercelCustomerCli({
 
   write(stdout, 'Triggering production redeploy so env takes effect…\n');
   const listed = await runVercelCommand(listProductionArgv(), runOpts);
-  printCommandOutput(stdout, listed.stdout, env);
+  printCommandOutput(stdout, listed.stdout, env, secretValues);
   if (listed.code !== 0) {
     write(stderr, 'Failed to list production deployments.\n');
-    printCommandOutput(stderr, listed.stderr || listed.stdout, env);
+    printCommandOutput(stderr, listed.stderr || listed.stdout, env, secretValues);
     return 1;
   }
 
@@ -1291,10 +1799,10 @@ export async function runVercelCustomerCli({
   let deployStdout;
   if (target?.uid) {
     const redeploy = await runVercelCommand(redeployArgv(target.uid), runOpts);
-    printCommandOutput(stdout, redeploy.stdout, env);
+    printCommandOutput(stdout, redeploy.stdout, env, secretValues);
     if (redeploy.code !== 0) {
       write(stderr, `vercel redeploy failed (exit ${redeploy.code}).\n`);
-      printCommandOutput(stderr, redeploy.stderr || redeploy.stdout, env);
+      printCommandOutput(stderr, redeploy.stderr || redeploy.stdout, env, secretValues);
       return 1;
     }
     deployStdout = redeploy.stdout;
@@ -1304,10 +1812,10 @@ export async function runVercelCustomerCli({
       'No production deployment found to rebuild. Creating one with vercel deploy --prod --yes.\n'
     );
     const deployed = await runVercelCommand(deployProdArgv(), runOpts);
-    printCommandOutput(stdout, deployed.stdout, env);
+    printCommandOutput(stdout, deployed.stdout, env, secretValues);
     if (deployed.code !== 0) {
       write(stderr, `vercel deploy --prod failed (exit ${deployed.code}).\n`);
-      printCommandOutput(stderr, deployed.stderr || deployed.stdout, env);
+      printCommandOutput(stderr, deployed.stderr || deployed.stdout, env, secretValues);
       return 1;
     }
     deployStdout = deployed.stdout;
@@ -1334,9 +1842,14 @@ export async function runVercelCustomerCli({
     inspect: (ref) => runVercelCommand(deploymentInspectArgv(ref), runOpts)
   });
   if (!waited.ok) {
-    write(stderr, `${formatDeploymentWaitFailure({ ...waited, timeoutMs, env })}\n`);
+    write(stderr, `${formatDeploymentWaitFailure({
+      ...waited,
+      timeoutMs,
+      env,
+      extraValues: secretValues
+    })}\n`);
     if (!waited.unparsed && waited.inspect?.stderr) {
-      printCommandOutput(stderr, waited.inspect.stderr, env);
+      printCommandOutput(stderr, waited.inspect.stderr, env, secretValues);
     }
     return 1;
   }

@@ -371,7 +371,7 @@ export function plannedOnboardSteps({
       id: 'C',
       name: 'vercel:customer',
       command: vercelCmd,
-      summary: 'Push TURSO_* + SESSION_SECRET to Production+Preview, redeploy, and wait until Production is Ready. Includes step B when run via vercel:customer --apply.'
+      summary: 'Write separate Production and Preview secrets (sensitive) plus PROCUREFLOW_TENANT on both, redeploy, and wait until Production is Ready. Includes step B when run via vercel:customer --apply.'
     },
     {
       id: 'D',
@@ -409,7 +409,7 @@ export function formatOnboardDryRun({
   const steps = plannedOnboardSteps({
     slug, dbName, projectName, withOrg, smoke, email, name, baseUrl, location, maxGroups
   });
-  const vercelPlan = buildApplyPlan({ slug, projectName, rotate });
+  const vercelPlan = buildApplyPlan({ slug, projectName, dbName, rotate });
   const provision = steps.find((step) => step.name === 'provision:customer');
   const smokeStep = steps.find((step) => step.name === 'smoke');
   const sessionSet = Boolean(asTrimmed(env.SESSION_SECRET));
@@ -459,7 +459,7 @@ export function formatOnboardDryRun({
     '  If this directory is linked to a different project, --apply stops and does not retarget.',
     `  ${VERCEL_GITHUB_LIMIT}`,
     '',
-    'Step C — vercel:customer env + redeploy (uses Step A secrets; no manual export):',
+    'Step C — vercel:customer env + redeploy (Production uses Step A; Preview is a separate database and a separate SESSION_SECRET):',
     ...vercelPlan.listEnv.map((cmd) => `  ${cmd.display}`),
     ...vercelPlan.envCommands.map((cmd) => `  ${cmd.display}`),
     `  ${vercelPlan.listProduction.display}`,

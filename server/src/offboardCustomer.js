@@ -54,8 +54,11 @@ import {
 
 /**
  * Keys removed on --apply, per Vercel target. This is the Deploy 1 §3.1 list.
- * It is not CUSTOMER_ENV_KEYS (the three values vercel:customer still writes).
- * A missing key is success. Production and Preview do not share the Turso pair.
+ * vercel:customer writes the Turso pair for that environment, SESSION_SECRET,
+ * and PROCUREFLOW_TENANT. PORTAL_TOKEN_SECRET, CRON_SECRET, and
+ * WEBHOOK_SIGNING_SECRET are removed when present; the customer CLIs do not
+ * write them. A missing key is success. Production and Preview do not share
+ * the Turso pair or SESSION_SECRET.
  */
 export const OFFBOARD_ENV_KEYS_BY_TARGET = Object.freeze({
   production: Object.freeze([

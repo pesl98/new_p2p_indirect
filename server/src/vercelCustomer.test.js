@@ -5,15 +5,19 @@ import fs from 'node:fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
+  CUSTOMER_ENV_BINDINGS,
   CUSTOMER_ENV_KEYS,
   DEMO_PERSONA_SWITCHER_KEY,
+  TENANT_ENV_KEY,
   VERCEL_CUSTOMER_HELP,
   VERCEL_ENV_TARGETS,
+  assignPerEnvironmentSecrets,
   buildApplyPlan,
   defaultProjectName,
   envAddArgv,
   envLsArgv,
   formatDryRunReport,
+  mintSessionSecrets,
   parseEnvLsNames,
   missingCustomerEnvKeys,
   normalizeSlug,
@@ -31,6 +35,8 @@ import {
   runProcess,
   runVercelCustomerCli,
   suggestedBaseUrl,
+  tursoShowUrlArgv,
+  tursoTokensCreateArgv,
   waitForDeploymentReady,
   DEFAULT_VERCEL_READY_TIMEOUT_MS
 } from './vercelCustomer.js';
@@ -61,6 +67,23 @@ function inspectJson(state, extra = {}) {
     readyState: state,
     ...extra
   })}\n`;
+}
+
+const PREVIEW_TOKEN = 'preview-db-token-distinct-from-production';
+
+function answerTurso(args, { onStdin } = {}) {
+  if (args[0] !== 'db') return null;
+  if (args[1] === 'show') {
+    return fakeChild({ stdout: `libsql://${args[2]}.turso.io\n`, onStdin });
+  }
+  if (args[1] === 'tokens' && args[2] === 'create') {
+    const name = String(args[3]);
+    const token = name.endsWith('-preview')
+      ? PREVIEW_TOKEN
+      : `production-token-for-${name}`;
+    return fakeChild({ stdout: `${token}\n`, onStdin });
+  }
+  return null;
 }
 
 function fakeChild({
@@ -175,32 +198,45 @@ describe('vercel:customer env gating', () => {
     assert.deepEqual(missingCustomerEnvKeys(readyEnv()), []);
   });
 
-  test('apply plan covers three keys on production and preview and skips the demo switcher', () => {
+  test('apply plan writes separate secrets per environment and skips the demo switcher', () => {
     const plan = buildApplyPlan({ slug: 'acme', projectName: 'procureflow-acme' });
-    assert.equal(plan.envCommands.length, 6);
+    assert.equal(plan.envCommands.length, CUSTOMER_ENV_BINDINGS.length);
     assert.deepEqual(
-      plan.envCommands.map((c) => [c.key, c.target]),
-      CUSTOMER_ENV_KEYS.flatMap((key) => VERCEL_ENV_TARGETS.map((target) => [key, target]))
+      plan.envCommands.map((c) => [c.key, c.target, c.sensitive]),
+      CUSTOMER_ENV_BINDINGS.map((binding) => [binding.key, binding.target, binding.sensitive])
     );
-    assert.deepEqual(envAddArgv('SESSION_SECRET', 'preview'), [
-      'env', 'add', 'SESSION_SECRET', 'preview', '--yes'
+    assert.equal(plan.envCommands.some((c) => c.key === 'TURSO_DATABASE_URL' && c.target === 'preview'), false);
+    assert.equal(plan.envCommands.some((c) => c.key === 'TURSO_AUTH_TOKEN' && c.target === 'preview'), false);
+    assert.equal(plan.previewDb, 'procureflow-acme-preview');
+    assert.deepEqual(envAddArgv('SESSION_SECRET', 'preview', { sensitive: true }), [
+      'env', 'add', 'SESSION_SECRET', 'preview', '--yes', '--sensitive'
     ]);
-    assert.deepEqual(envAddArgv('SESSION_SECRET', 'preview', { rotate: true }), [
-      'env', 'add', 'SESSION_SECRET', 'preview', '--yes', '--force'
+    assert.deepEqual(envAddArgv('SESSION_SECRET', 'preview', { sensitive: true, rotate: true }), [
+      'env', 'add', 'SESSION_SECRET', 'preview', '--yes', '--sensitive', '--force'
+    ]);
+    assert.deepEqual(envAddArgv(TENANT_ENV_KEY, 'production'), [
+      'env', 'add', TENANT_ENV_KEY, 'production', '--yes'
     ]);
     assert.equal(plan.envCommands.every((c) => !c.argv.includes('--force')), true);
-    assert.deepEqual(
-      buildApplyPlan({ slug: 'acme', projectName: 'procureflow-acme', rotate: true })
-        .envCommands.map((c) => c.argv),
-      CUSTOMER_ENV_KEYS.flatMap((key) => VERCEL_ENV_TARGETS.map(
-        (target) => ['env', 'add', key, target, '--yes', '--force']
-      ))
+    assert.equal(
+      plan.envCommands.filter((c) => c.sensitive).every((c) => c.argv.includes('--sensitive')),
+      true
     );
+    assert.equal(
+      plan.envCommands.filter((c) => !c.sensitive).every((c) => !c.argv.includes('--sensitive')),
+      true
+    );
+    const rotated = buildApplyPlan({
+      slug: 'acme',
+      projectName: 'procureflow-acme',
+      rotate: true
+    });
+    assert.equal(rotated.envCommands.every((c) => c.argv.includes('--force')), true);
     assert.deepEqual(plan.skipped, [DEMO_PERSONA_SWITCHER_KEY]);
-    assert.doesNotMatch(
-      plan.envCommands.map((c) => c.display).join('\n'),
-      /DEMO_PERSONA_SWITCHER/
-    );
+    const display = plan.envCommands.map((c) => c.display).join('\n');
+    assert.doesNotMatch(display, /DEMO_PERSONA_SWITCHER/);
+    assert.match(display, /minted preview SESSION_SECRET/);
+    assert.doesNotMatch(display, /\$SESSION_SECRET" \| vercel env add SESSION_SECRET preview/);
   });
 
   test('parseEnvLsNames reads key names and drops values', () => {
@@ -241,7 +277,9 @@ describe('vercel:customer CLI (no live Vercel)', () => {
     assert.equal(stdout.text, VERCEL_CUSTOMER_HELP);
     assert.match(stdout.text, /--dry-run/);
     assert.match(stdout.text, /--apply/);
-    assert.match(stdout.text, /never invented/);
+    assert.match(stdout.text, /Dry-run does not mint secrets/);
+    assert.match(stdout.text, /--sensitive/);
+    assert.match(stdout.text, new RegExp(TENANT_ENV_KEY));
     assert.match(stdout.text, /DEMO_PERSONA_SWITCHER/);
     assert.match(stdout.text, /vercel project add/);
     assert.match(stdout.text, /vercel link --yes --project/);
@@ -276,27 +314,29 @@ describe('vercel:customer CLI (no live Vercel)', () => {
     assert.match(stderr.text, /--slug is required/);
   });
 
-  test('refuses missing env on dry-run (does not invent secrets, does not spawn)', async () => {
+  test('dry-run with an empty shell prints the per-environment plan and does not spawn', async () => {
     let spawned = false;
-    const { stderr } = captureStreams();
+    const { stdout, stderr } = captureStreams();
     const code = await runVercelCustomerCli({
       argv: ['--slug', 'acme'],
-      env: {
-        TURSO_DATABASE_URL: 'libsql://procureflow-acme.turso.io',
-        PROCUREFLOW_SECRET_SLUG: 'acme'
-      },
-      stdout: captureStreams().stdout,
+      env: {},
+      stdout,
       stderr,
       spawnFn() {
         spawned = true;
         return fakeChild();
       }
     });
-    assert.equal(code, 1);
+    assert.equal(code, 0, stderr.text);
     assert.equal(spawned, false);
-    assert.match(stderr.text, /Refusing to invent secrets/);
-    assert.match(stderr.text, /TURSO_AUTH_TOKEN/);
-    assert.match(stderr.text, /SESSION_SECRET/);
+    assert.match(stdout.text, /TURSO_AUTH_TOKEN\s+unset/);
+    assert.match(stdout.text, /SESSION_SECRET\s+unset/);
+    assert.match(stdout.text, /minted separately for Production and Preview/);
+    assert.match(stdout.text, /TURSO_PREVIEW_DATABASE_URL on preview/);
+    assert.match(stdout.text, /PROCUREFLOW_TENANT=acme on production/);
+    assert.match(stdout.text, /PROCUREFLOW_TENANT=acme on preview/);
+    assert.doesNotMatch(stdout.text, /Set TURSO_DATABASE_URL on preview/);
+    assert.doesNotMatch(stdout.text, /Set TURSO_AUTH_TOKEN on preview/);
     assert.doesNotMatch(stderr.text, /tok_/);
   });
 
@@ -338,18 +378,73 @@ describe('vercel:customer CLI (no live Vercel)', () => {
     assert.match(dry.stdout.text, /SESSION_SECRET/);
   });
 
-  test('refuses missing env on --apply', async () => {
-    const { stderr } = captureStreams();
+  test('--apply with an empty shell reads both databases and mints two session secrets', async () => {
+    const calls = [];
+    const stdinValues = [];
+    const link = linkedProjectFs('procureflow-acme');
+    const { stdout, stderr } = captureStreams();
+    let sessionDraw = 0;
     const code = await runVercelCustomerCli({
       argv: ['--slug', 'acme', '--apply'],
       env: {},
-      stdout: captureStreams().stdout,
+      cwd: '/tmp/linked-acme',
+      stdout,
       stderr,
-      spawnFn() { throw new Error('should not spawn'); }
+      existsSync: link.existsSync,
+      readFileSync: link.readFileSync,
+      randomBytesFn(n) {
+        sessionDraw += 1;
+        return Buffer.alloc(n, sessionDraw);
+      },
+      spawnFn(command, args) {
+        calls.push({ command, args: [...args] });
+        const onStdin = (data) => stdinValues.push({ args: [...args], data: String(data) });
+        const turso = answerTurso(args, { onStdin });
+        if (turso) return turso;
+        if (args[0] === 'whoami') return fakeChild({ stdout: 'operator\n', onStdin });
+        if (args[0] === 'env' && args[1] === 'ls') {
+          return fakeChild({ stdout: 'No Environment Variables found\n', onStdin });
+        }
+        if (args[0] === 'env' && args[1] === 'add') return fakeChild({ stdout: 'Created\n', onStdin });
+        if (args[0] === 'ls') {
+          return fakeChild({
+            stdout: JSON.stringify([{ uid: 'dpl_acme123', url: 'procureflow-acme.vercel.app' }]),
+            onStdin
+          });
+        }
+        if (args[0] === 'redeploy') return fakeChild({ stdout: 'https://procureflow-acme-abc123.vercel.app\n', onStdin });
+        if (args[0] === 'inspect') return fakeChild({ stdout: inspectJson('READY'), onStdin });
+        throw new Error(`unexpected spawn ${command} ${args.join(' ')}`);
+      }
     });
-    assert.equal(code, 1);
-    assert.match(stderr.text, /Refusing to invent secrets/);
-    assert.match(stderr.text, /TURSO_DATABASE_URL/);
+    assert.equal(code, 0, stderr.text);
+    const tursoCalls = calls.filter((c) => c.command === 'turso').map((c) => c.args);
+    assert.deepEqual(tursoCalls, [
+      tursoShowUrlArgv('procureflow-acme'),
+      tursoTokensCreateArgv('procureflow-acme'),
+      tursoShowUrlArgv('procureflow-acme-preview'),
+      tursoTokensCreateArgv('procureflow-acme-preview')
+    ]);
+    const added = stdinValues.filter((s) => s.args[1] === 'add');
+    const stdinFor = (key, target) => added.find((s) => s.args[2] === key && s.args[3] === target).data;
+    const prodSession = stdinFor('SESSION_SECRET', 'production');
+    const previewSession = stdinFor('SESSION_SECRET', 'preview');
+    assert.notEqual(prodSession, previewSession);
+    assert.ok(prodSession.length >= 32);
+    assert.ok(previewSession.length >= 32);
+    assert.notEqual(stdinFor('TURSO_AUTH_TOKEN', 'production'), stdinFor('TURSO_PREVIEW_AUTH_TOKEN', 'preview'));
+    assert.notEqual(stdinFor('TURSO_DATABASE_URL', 'production'), stdinFor('TURSO_PREVIEW_DATABASE_URL', 'preview'));
+    assert.equal(stdinFor(TENANT_ENV_KEY, 'production'), 'acme');
+    assert.equal(stdinFor(TENANT_ENV_KEY, 'preview'), 'acme');
+    for (const row of added) {
+      const secret = row.args[2] !== TENANT_ENV_KEY;
+      assert.equal(row.args.includes('--sensitive'), secret, row.args.join(' '));
+      assert.equal(row.args.includes('--force'), false);
+    }
+    assert.equal(stdout.text.includes(prodSession), false);
+    assert.equal(stdout.text.includes(previewSession), false);
+    assert.equal(stdout.text.includes(PREVIEW_TOKEN), false);
+    assert.equal(stderr.text.includes(PREVIEW_TOKEN), false);
   });
 
   test('refuses --apply together with --dry-run', async () => {
@@ -399,14 +494,19 @@ describe('vercel:customer CLI (no live Vercel)', () => {
     assert.match(stdout.text, /Project name:   procureflow-acme/);
     assert.match(stdout.text, /https:\/\/procureflow-acme\.vercel\.app/);
     assert.match(stdout.text, /Set TURSO_DATABASE_URL on production/);
-    assert.match(stdout.text, /Set TURSO_DATABASE_URL on preview/);
+    assert.doesNotMatch(stdout.text, /Set TURSO_DATABASE_URL on preview/);
     assert.match(stdout.text, /Set TURSO_AUTH_TOKEN on production/);
-    assert.match(stdout.text, /Set TURSO_AUTH_TOKEN on preview/);
+    assert.doesNotMatch(stdout.text, /Set TURSO_AUTH_TOKEN on preview/);
     assert.match(stdout.text, /Set SESSION_SECRET on production/);
     assert.match(stdout.text, /Set SESSION_SECRET on preview/);
+    assert.match(stdout.text, /not the production secret/);
+    assert.match(stdout.text, /PROCUREFLOW_TENANT=acme on production/);
+    assert.match(stdout.text, /PROCUREFLOW_TENANT=acme on preview/);
     assert.match(stdout.text, /Leave DEMO_PERSONA_SWITCHER unset/);
-    assert.match(stdout.text, /printf '%s' "\$TURSO_AUTH_TOKEN" \| vercel env add TURSO_AUTH_TOKEN production --yes/);
+    assert.match(stdout.text, /printf '%s' "\$TURSO_AUTH_TOKEN or turso db tokens create procureflow-acme" \| vercel env add TURSO_AUTH_TOKEN production --yes --sensitive/);
+    assert.match(stdout.text, /--sensitive/);
     assert.doesNotMatch(stdout.text, /--force/);
+    assert.doesNotMatch(stdout.text, /\$SESSION_SECRET" \| vercel env add SESSION_SECRET preview/);
     assert.match(stdout.text, /left untouched/);
     assert.match(stdout.text, /vercel env ls production/);
     assert.match(stdout.text, /vercel project add procureflow-acme/);
@@ -490,6 +590,7 @@ describe('vercel:customer CLI (no live Vercel)', () => {
       existsSync: () => false,
       spawnFn(_command, args) {
         calls.push([...args]);
+        if (args[0] === 'db') return answerTurso(args);
         if (args[0] === 'whoami') return fakeChild({ stdout: 'operator\n' });
         if (args[0] === 'project' && args[1] === 'add') {
           return fakeChild({ stdout: 'Success! Project procureflow-acme added\n' });
@@ -512,7 +613,7 @@ describe('vercel:customer CLI (no live Vercel)', () => {
     assert.deepEqual(calls[2], projectLinkArgv('procureflow-acme'));
     const envIndex = calls.findIndex((args) => args[0] === 'env');
     assert.ok(envIndex > 2);
-    assert.equal(calls.filter((args) => args[0] === 'env' && args[1] === 'add').length, 6);
+    assert.equal(calls.filter((args) => args[0] === 'env' && args[1] === 'add').length, 8);
     assert.equal(calls.filter((args) => args[0] === 'env' && args[1] === 'ls').length, 2);
     assert.equal(calls.some((args) => args.includes('--force')), false);
     assert.match(stdout.text, /Ensuring Vercel project procureflow-acme/);
@@ -533,6 +634,7 @@ describe('vercel:customer CLI (no live Vercel)', () => {
       existsSync: () => false,
       spawnFn(_command, args) {
         calls.push(args[0] === 'project' ? args.slice(0, 2).join(' ') : args[0]);
+        if (args[0] === 'db') return answerTurso(args);
         if (args[0] === 'whoami') return fakeChild({ stdout: 'operator\n' });
         if (args[0] === 'project') {
           return fakeChild({ exitCode: 1, stderr: 'Error: Project already exists (409)\n' });
@@ -594,6 +696,8 @@ describe('vercel:customer CLI (no live Vercel)', () => {
       spawnFn(command, args, options) {
         calls.push({ command, args, cwd: options.cwd });
         const onStdin = (data) => stdinValues.push({ args: [...args], data: String(data) });
+        const turso = answerTurso(args, { onStdin });
+        if (turso) return turso;
         if (args[0] === 'whoami') {
           return fakeChild({ stdout: 'operator\n', onStdin });
         }
@@ -627,26 +731,42 @@ describe('vercel:customer CLI (no live Vercel)', () => {
     assert.equal(calls.some((c) => c.args[0] === 'project' || c.args[0] === 'link'), false);
     assert.match(stdout.text, /Already linked to procureflow-acme — skipping project add and link/);
     const envCalls = calls.filter((c) => c.args[0] === 'env' && c.args[1] === 'add');
-    assert.equal(envCalls.length, 6);
+    assert.equal(envCalls.length, CUSTOMER_ENV_BINDINGS.length);
     assert.deepEqual(
       envCalls.map((c) => c.args),
-      CUSTOMER_ENV_KEYS.flatMap((key) => VERCEL_ENV_TARGETS.map(
-        (target) => ['env', 'add', key, target, '--yes']
-      ))
+      CUSTOMER_ENV_BINDINGS.map((binding) => envAddArgv(binding.key, binding.target, {
+        sensitive: binding.sensitive
+      }))
     );
     assert.equal(envCalls.some((c) => c.args.includes('--force')), false);
+    assert.equal(
+      envCalls.filter((c) => c.args[2] !== TENANT_ENV_KEY).every((c) => c.args.includes('--sensitive')),
+      true
+    );
+    assert.equal(
+      envCalls.filter((c) => c.args[2] === TENANT_ENV_KEY).every((c) => !c.args.includes('--sensitive')),
+      true
+    );
     assert.deepEqual(
       calls.filter((c) => c.args[0] === 'env' && c.args[1] === 'ls').map((c) => c.args),
       [envLsArgv('production'), envLsArgv('preview')]
     );
-    assert.deepEqual(
-      stdinValues.filter((s) => s.args[1] === 'add').map((s) => s.data),
-      [
-        env.TURSO_DATABASE_URL, env.TURSO_DATABASE_URL,
-        env.TURSO_AUTH_TOKEN, env.TURSO_AUTH_TOKEN,
-        env.SESSION_SECRET, env.SESSION_SECRET
-      ]
-    );
+    const addedStdin = stdinValues.filter((s) => s.args[1] === 'add');
+    const stdinFor = (key, target) => addedStdin.find((s) => s.args[2] === key && s.args[3] === target).data;
+    assert.equal(stdinFor('TURSO_DATABASE_URL', 'production'), env.TURSO_DATABASE_URL);
+    assert.equal(stdinFor('TURSO_AUTH_TOKEN', 'production'), env.TURSO_AUTH_TOKEN);
+    assert.equal(stdinFor('SESSION_SECRET', 'production'), env.SESSION_SECRET);
+    assert.equal(stdinFor(TENANT_ENV_KEY, 'production'), 'acme');
+    assert.equal(stdinFor(TENANT_ENV_KEY, 'preview'), 'acme');
+    assert.equal(stdinFor('TURSO_PREVIEW_DATABASE_URL', 'preview'), 'libsql://procureflow-acme-preview.turso.io');
+    assert.equal(stdinFor('TURSO_PREVIEW_AUTH_TOKEN', 'preview'), PREVIEW_TOKEN);
+    const previewSession = stdinFor('SESSION_SECRET', 'preview');
+    assert.notEqual(previewSession, env.SESSION_SECRET);
+    assert.ok(previewSession.length >= 32);
+    assert.equal(addedStdin.some((s) => s.args[2] === 'TURSO_DATABASE_URL' && s.args[3] === 'preview'), false);
+    assert.equal(addedStdin.some((s) => s.args[2] === 'TURSO_AUTH_TOKEN' && s.args[3] === 'preview'), false);
+    assert.equal(stdout.text.includes(previewSession), false);
+    assert.equal(stdout.text.includes(PREVIEW_TOKEN), false);
     const ls = calls.find((c) => c.args[0] === 'ls');
     assert.deepEqual(ls.args, ['ls', '--environment', 'production']);
     const redeploy = calls.find((c) => c.args[0] === 'redeploy');
@@ -661,7 +781,7 @@ describe('vercel:customer CLI (no live Vercel)', () => {
     assert.match(stdout.text, /Production deployment https:\/\/procureflow-acme-abc123\.vercel\.app is Ready/);
     assert.match(stdout.text, /Production:\s+Ready/);
     assert.equal(calls.some((c) => c.args.includes('seed') || c.args[0] === 'deploy'), false);
-    assert.match(stdout.text, /Production\+Preview env set/);
+    assert.match(stdout.text, /Production and Preview env set/);
     assert.match(stdout.text, /DEMO_PERSONA_SWITCHER left unset/);
     assert.match(stdout.text, /BASE_URL=https:\/\/procureflow-acme\.vercel\.app npm run smoke/);
     assert.match(stdout.text, /provision:customer/);
@@ -688,6 +808,7 @@ describe('vercel:customer CLI (no live Vercel)', () => {
       readFileSync: link.readFileSync,
       spawnFn(_command, args) {
         calls.push(args[0]);
+        if (args[0] === 'db') return answerTurso(args);
         if (args[0] === 'whoami') return fakeChild({ stdout: 'operator\n' });
         if (args[0] === 'env') return fakeChild();
         if (args[0] === 'ls') return fakeChild({ stdout: 'No deployments found.\n' });
@@ -716,6 +837,7 @@ describe('vercel:customer CLI (no live Vercel)', () => {
       readFileSync: () => JSON.stringify({ projectId: 'prj_legacy', orgId: 'team_legacy' }),
       spawnFn(_command, args) {
         calls.push([...args]);
+        if (args[0] === 'db') return answerTurso(args);
         if (args[0] === 'whoami') return fakeChild({ stdout: 'operator\n' });
         if (args[0] === 'project' && args[1] === 'inspect') {
           return fakeChild({ stdout: JSON.stringify({ id: 'prj_legacy', name: 'procureflow-acme' }) });
@@ -910,6 +1032,7 @@ describe('Production Ready wait', () => {
       calls,
       spawnFn(_command, args) {
         calls.push([...args]);
+        if (args[0] === 'db') return answerTurso(args);
         if (args[0] === 'whoami') return fakeChild({ stdout: 'operator\n' });
         if (args[0] === 'env') return fakeChild();
         if (args[0] === 'ls') {
@@ -1053,7 +1176,9 @@ describe('helpers', () => {
       projectName: 'procureflow-acme',
       env: readyEnv()
     });
-    assert.match(text, /Production \+ Preview/);
+    assert.match(text, /separate Production and Preview secrets/);
+    assert.match(text, /PROCUREFLOW_TENANT=acme on preview/);
+    assert.match(text, /--sensitive/);
     assert.match(text, /--apply/);
     assert.match(text, /Does not create a Turso database/);
     assert.match(text, /vercel inspect <new-deployment-url-or-id> --json/);
@@ -1091,7 +1216,7 @@ describe('helpers', () => {
         { key: 'SESSION_SECRET', value: env.SESSION_SECRET }
       ],
       preview: [
-        { key: 'TURSO_AUTH_TOKEN', value: env.TURSO_AUTH_TOKEN }
+        { key: 'TURSO_PREVIEW_AUTH_TOKEN', value: 'already-there' }
       ]
     };
     const code = await runVercelCustomerCli({
@@ -1104,6 +1229,7 @@ describe('helpers', () => {
       readFileSync: link.readFileSync,
       spawnFn(_command, args) {
         calls.push([...args]);
+        if (args[0] === 'db') return answerTurso(args);
         if (args[0] === 'whoami') return fakeChild({ stdout: 'operator\n' });
         if (args[0] === 'env' && args[1] === 'ls') {
           return fakeChild({ stdout: JSON.stringify(listed[args[2]] || []) });
@@ -1122,14 +1248,16 @@ describe('helpers', () => {
     assert.equal(code, 0, stderr.text);
     const adds = calls.filter((args) => args[1] === 'add');
     assert.deepEqual(adds, [
-      ['env', 'add', 'TURSO_DATABASE_URL', 'preview', '--yes'],
-      ['env', 'add', 'TURSO_AUTH_TOKEN', 'production', '--yes'],
-      ['env', 'add', 'SESSION_SECRET', 'preview', '--yes']
+      ['env', 'add', 'TURSO_AUTH_TOKEN', 'production', '--yes', '--sensitive'],
+      ['env', 'add', TENANT_ENV_KEY, 'production', '--yes'],
+      ['env', 'add', 'TURSO_PREVIEW_DATABASE_URL', 'preview', '--yes', '--sensitive'],
+      ['env', 'add', 'SESSION_SECRET', 'preview', '--yes', '--sensitive'],
+      ['env', 'add', TENANT_ENV_KEY, 'preview', '--yes']
     ]);
     assert.equal(adds.some((args) => args.includes('--force')), false);
     assert.match(stdout.text, /TURSO_DATABASE_URL is already set on production — left untouched/);
     assert.match(stdout.text, /SESSION_SECRET is already set on production — left untouched/);
-    assert.match(stdout.text, /TURSO_AUTH_TOKEN is already set on preview — left untouched/);
+    assert.match(stdout.text, /TURSO_PREVIEW_AUTH_TOKEN is already set on preview — left untouched/);
     assert.match(stdout.text, /The value was not read/);
     assert.equal(stdout.text.includes(env.TURSO_AUTH_TOKEN), false);
     assert.equal(stdout.text.includes(env.SESSION_SECRET), false);
@@ -1209,6 +1337,7 @@ describe('helpers', () => {
       readFileSync: link.readFileSync,
       spawnFn(_command, args) {
         calls.push([...args]);
+        if (args[0] === 'db') return answerTurso(args);
         if (args[0] === 'whoami') return fakeChild({ stdout: 'operator\n' });
         if (args[0] === 'env' && args[1] === 'ls') {
           throw new Error('env ls should not run when --rotate overwrites');
@@ -1226,10 +1355,20 @@ describe('helpers', () => {
     });
     assert.equal(code, 0, stderr.text);
     const adds = calls.filter((args) => args[1] === 'add');
-    assert.equal(adds.length, 6);
+    assert.equal(adds.length, CUSTOMER_ENV_BINDINGS.length);
     assert.equal(adds.every((args) => args.includes('--force')), true);
+    assert.equal(
+      adds.filter((args) => args[2] !== TENANT_ENV_KEY).every((args) => args.includes('--sensitive')),
+      true
+    );
+    assert.equal(
+      adds.filter((args) => args[2] === TENANT_ENV_KEY).every((args) => !args.includes('--sensitive')),
+      true
+    );
+    assert.equal(calls.some((args) => args[0] === 'env' && args[1] === 'ls'), false);
     assert.equal(stdout.text.includes(env.TURSO_AUTH_TOKEN), false);
     assert.equal(stdout.text.includes(env.SESSION_SECRET), false);
+    assert.equal(stdout.text.includes(PREVIEW_TOKEN), false);
   });
 
   test('--apply refuses to add when env name listing fails and does not print values', async () => {
@@ -1274,6 +1413,62 @@ describe('helpers', () => {
       }
     });
     assert.equal(result.code, 127);
+  });
+});
+
+describe('per-environment secret assignment', () => {
+  test('mints a preview SESSION_SECRET that is not the production secret', () => {
+    let n = 0;
+    const minted = mintSessionSecrets({
+      productionExisting: 'a'.repeat(32),
+      randomBytesFn(size) {
+        n += 1;
+        return Buffer.alloc(size, n);
+      }
+    });
+    assert.equal(minted.ok, true);
+    assert.equal(minted.production, 'a'.repeat(32));
+    assert.notEqual(minted.preview, minted.production);
+    assert.ok(minted.preview.length >= 32);
+    const both = mintSessionSecrets({
+      randomBytesFn(size) {
+        n += 1;
+        return Buffer.alloc(size, 10 + n);
+      }
+    });
+    assert.equal(both.ok, true);
+    assert.notEqual(both.production, both.preview);
+    assert.ok(both.production.length >= 32);
+    assert.ok(both.preview.length >= 32);
+  });
+
+  test('refuses a preview token or URL that repeats production', () => {
+    const base = {
+      slug: 'acme',
+      productionUrl: 'libsql://procureflow-acme.turso.io',
+      productionToken: 'production-token-value-xxxx',
+      previewUrl: 'libsql://procureflow-acme-preview.turso.io',
+      previewToken: 'preview-token-value-yyyy',
+      productionSession: 'p'.repeat(32),
+      previewSession: 'q'.repeat(32)
+    };
+    const ok = assignPerEnvironmentSecrets(base);
+    assert.equal(ok.ok, true);
+    assert.equal(ok.bindings.find((b) => b.kind === 'tenant' && b.target === 'production').value, 'acme');
+    assert.equal(ok.bindings.find((b) => b.kind === 'tenant' && b.target === 'preview').value, 'acme');
+    assert.equal(ok.bindings.filter((b) => b.kind === 'tenant').every((b) => b.sensitive === false), true);
+    assert.equal(ok.bindings.filter((b) => b.kind !== 'tenant').every((b) => b.sensitive === true), true);
+    const sameToken = assignPerEnvironmentSecrets({ ...base, previewToken: base.productionToken });
+    assert.equal(sameToken.ok, false);
+    assert.match(sameToken.message, /Preview auth token matches the production auth token/);
+    assert.doesNotMatch(sameToken.message, /production-token-value-xxxx/);
+    const sameHost = assignPerEnvironmentSecrets({ ...base, previewUrl: base.productionUrl });
+    assert.equal(sameHost.ok, false);
+    assert.match(sameHost.message, /same host/);
+    const sameSession = assignPerEnvironmentSecrets({ ...base, previewSession: base.productionSession });
+    assert.equal(sameSession.ok, false);
+    assert.match(sameSession.message, /SESSION_SECRET/);
+    assert.equal(sameSession.message.includes('p'.repeat(32)), false);
   });
 });
 

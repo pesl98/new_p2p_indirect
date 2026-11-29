@@ -48,6 +48,12 @@ function fakeChild({
 function vercelSpawn(calls) {
   return (_command, args) => {
     calls.push([...args]);
+    if (args[0] === 'db' && args[1] === 'show') {
+      return fakeChild({ stdout: `libsql://${args[2]}.turso.io\n` });
+    }
+    if (args[0] === 'db' && args[1] === 'tokens') {
+      return fakeChild({ stdout: `preview-token-for-${args[3]}-not-production-xx\n` });
+    }
     if (args[0] === 'whoami') return fakeChild({ stdout: 'operator\n' });
     if (args[0] === 'project' && args[1] === 'add') return fakeChild({ stdout: 'added\n' });
     if (args[0] === 'link') return fakeChild({ stdout: 'linked\n' });

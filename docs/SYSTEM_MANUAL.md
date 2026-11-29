@@ -895,7 +895,8 @@ Full env table: **[DEPLOYMENT.md](DEPLOYMENT.md)**. Keys (no values): [`.env.exa
 | Variable | Customer deploy |
 | --- | --- |
 | `TURSO_DATABASE_URL` + `TURSO_AUTH_TOKEN` | Required on Vercel (classic libSQL URL + **database** token) |
-| `SESSION_SECRET` | Required (signs `pf_session`) |
+| `SESSION_SECRET` | Required (signs `pf_session`). Production and Preview each have their own value. |
+| `PROCUREFLOW_TENANT` | Slug, written on Production and Preview by `vercel:customer`. Plain, not a secret. The app does not read it yet. |
 | `IDENTITY_PROVIDER` | `local` (default), `oidc`, or `saml`. See [§3 SSO](#sso-oidc-or-saml) |
 | `APP_BASE_URL` | Required when SSO is on (this customer’s origin) |
 | `DEMO_PERSONA_SWITCHER` | Leave unset |
@@ -944,14 +945,14 @@ npm run turso:customer -- --apply
 
 1. **Turso DB + token + `SESSION_SECRET`:** prefer `npm run onboard:customer -- --slug <customer>` (dry-run) then `--apply`. Or the Turso-only CLI: `npm run turso:customer -- --slug <customer>` (dry-run) then `--apply`. Classic libSQL only (not `--tursodb`). Mints a **database token** (`turso db tokens create`, not an org JWT). Reuses an existing DB. Generates `SESSION_SECRET` unless already set in the shell (does not silently rotate). A secret already set must be at least 32 characters (`openssl rand -hex 32`); a shorter one is refused and is not printed. The orchestrator passes exports to the next step; the Turso-only CLI prints them for you to copy.
 2. **New Vercel project** `procureflow-<slug>` (root = repo root; build from `vercel.json`). `vercel:customer --apply` runs `vercel project add` then `vercel link --yes --project` unless this directory is already linked to that name. It does not import GitHub. A directory linked to a different project fails closed.
-3. Export the three secrets in the shell (the Vercel CLI **refuses to invent secrets**), then:
+3. Write per-environment secrets (Production Turso URL and token on Production, preview URL and token on Preview, a separate `SESSION_SECRET` on each, `PROCUREFLOW_TENANT=<customer>` on both). Secrets use `vercel env add --sensitive`. The table is [CUSTOMER-DEPLOY-PLAN.md §3.1](CUSTOMER-DEPLOY-PLAN.md#31-per-environment-secrets).
 
    ```bash
    npm run vercel:customer -- --slug <customer>            # dry-run
-   npm run vercel:customer -- --slug <customer> --apply    # Production + Preview + redeploy, then wait until Ready
+   npm run vercel:customer -- --slug <customer> --apply    # separate Production and Preview secrets, then wait until Ready
    ```
 
-   Never sets `DEMO_PERSONA_SWITCHER`. Preview URLs stay broken if vars are Production-only. Env changes do not retrofit an already-built Preview.
+   Never sets `DEMO_PERSONA_SWITCHER`. A production secret is not copied onto Preview. An existing name is left untouched unless you pass `--rotate`. Env changes do not retrofit an already-built Preview.
 4. **Same `TURSO_*` on the laptop:**
 
    ```bash
