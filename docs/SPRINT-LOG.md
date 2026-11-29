@@ -85,7 +85,11 @@ These merged feature PRs are context, not part of the daily program. The log bel
 | — | 2026-11-24 | Cap active login-rate rows at 50,000 so a burst of distinct addresses cannot grow the table inside one window | [#99](https://github.com/pesl98/new_p2p_indirect/pull/99) | Cap active login rate windows at 50,000 rows | `2d4cac07d642705a91733b95898542142b8aab4e` | merged |
 | — | 2026-11-25 | Stop a shell that still holds another customer's Turso URL or generated secret from writing it into a different customer, and stop `vercel env add` from overwriting a key unless `--rotate` is passed | [#103](https://github.com/pesl98/new_p2p_indirect/pull/103) | Deploy safety: cross-customer shell guard | `f61a11afcd0fb438c9de6a0a380c528c0a1aa3c6` | merged |
 | — | 2026-11-26 | Dump the customer database outside the git checkout before offboard destroys it, and remove the full per-environment secret list | [#105](https://github.com/pesl98/new_p2p_indirect/pull/105) | Deploy 1 offboard safety: dump before destroy | `e9ec33c59b8e95ef2e4ecc43c707767253e36112` | merged |
-| — | 2026-11-27 | One Turso group `procureflow-<slug>` plus a production database and a preview database in that group; stop when a new group would exceed quota | [#107](https://github.com/pesl98/new_p2p_indirect/pull/107) | Deploy 1: one Turso group per customer + preview database | | open |
+| — | 2026-11-27 | One Turso group `procureflow-<slug>` plus a production database and a preview database in that group; stop when a new group would exceed quota | [#107](https://github.com/pesl98/new_p2p_indirect/pull/107) | Deploy 1: one Turso group per customer + preview database | `b476effbca3ee6ddeb1b7222d6732f42cd8900de` | merged |
+| — | 2026-11-29 | Dependabot: lucide-react 1.80.0 in the client | [#108](https://github.com/pesl98/new_p2p_indirect/pull/108) | Bump lucide-react from 1.75.0 to 1.80.0 in /client | `bf3ce9f50a828e080381522d8a02035668dd6fd8` | merged |
+| — | 2026-11-29 | Dependabot: @node-saml/node-saml 5.2.0 | [#112](https://github.com/pesl98/new_p2p_indirect/pull/112) | Bump @node-saml/node-saml from 5.1.0 to 5.2.0 | `641f71426b2d2f9cf1ea1ef368353f0000e3f429` | merged |
+| — | 2026-11-29 | Dependabot: ai 7.0.181 | [#110](https://github.com/pesl98/new_p2p_indirect/pull/110) | Bump ai from 7.0.140 to 7.0.181 | `0d8ebaabdc253c672cd542566f4cfdc1217dabd7` | merged |
+| — | 2026-11-29 | Per-environment secrets in `vercel:customer`: separate Production and Preview values, sensitive flag, `PROCUREFLOW_TENANT` on both | | Deploy 1 §3.1: per-environment Vercel secrets | | open |
 
 ## Sprint 1 — Full authorization rewrite
 
@@ -857,7 +861,9 @@ No new required deployment environment variable. The running app is unchanged. T
 
 **PR:** https://github.com/pesl98/new_p2p_indirect/pull/107 (#107).
 
-**Status:** open.
+**Merge SHA:** `b476effbca3ee6ddeb1b7222d6732f42cd8900de` (squash-merged 2026-11-27).
+
+**Status:** merged.
 
 ### What changed
 
@@ -876,4 +882,34 @@ No new required deployment environment variable. No production database, Vercel 
 `server/src/tursoCustomer.test.js` checks that a dry-run lists `turso group create procureflow-acme` and both `turso db create` commands with `--group` and without `--tursodb`, that a known quota exits non-zero before any create, that an existing group and both databases spawn no create, that `--location` is passed only when given and only on group create, and that invalidate/destroy never appear in argv. `server/src/onboardCustomer.test.js` checks the same dry-run commands and that `--location` / `--max-groups` are forwarded only to the Turso step. `server/src/customerShellGuard.test.js` still passes.
 
 `npm test`: 852 passing. Client production build succeeded. `npm audit --omit=dev --audit-level=high` (root and `client`) reported 0 vulnerabilities.
+
+## Deploy 1 §3.1: per-environment Vercel secrets
+
+**Date:** 2026-11-29
+
+**Goal:** `vercel:customer` writes separate Production and Preview secrets. A production secret is not reused on Preview. Secrets are stored as Vercel sensitive environment variables. `PROCUREFLOW_TENANT` is the slug on both environments.
+
+**Status:** open.
+
+### What changed
+
+- Production receives `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` from the production database (the shell pair when it already names that database, otherwise `turso db show` and `turso db tokens create`). Preview receives `TURSO_PREVIEW_DATABASE_URL` and `TURSO_PREVIEW_AUTH_TOKEN` from `procureflow-<slug>-preview`. Those production names are not copied onto Preview.
+- `SESSION_SECRET` is minted independently for each environment. Each value is at least 32 characters. A shell `SESSION_SECRET` that is already set and long enough is used for Production only. Preview always gets a different value.
+- Secret rows are `vercel env add … --yes --sensitive`. `PROCUREFLOW_TENANT=<slug>` is plain and is set on Production and Preview.
+- The #103 shell guard is unchanged: another customer's Turso URL or an unlabeled generated secret exits before any Turso or Vercel process, and the message does not print the value. Without `--rotate`, `vercel env ls` is names only and an existing key is left untouched. `--rotate` is still the only path that passes `--force`.
+- No application or runtime code changed. `PORTAL_TOKEN_SECRET`, `CRON_SECRET`, and `WEBHOOK_SIGNING_SECRET` are still not written by the CLIs. Offboard still removes them when they are present.
+
+### Existing deploys
+
+No production database, Vercel env, or Turso database is touched by this change. The running app is unchanged. An existing customer project keeps the env it already has until an operator runs `vercel:customer --apply` (missing names only) or `--rotate`.
+
+### Tests
+
+`server/src/vercelCustomer.test.js` checks that an empty shell reads the production database and the preview database, that the two `SESSION_SECRET` values differ and are at least 32 characters, that the preview token and URL are not the production ones, that secret adds include `--sensitive` and `PROCUREFLOW_TENANT` does not, that both environments get `PROCUREFLOW_TENANT`, and that `--rotate` is still required before `--force`. `server/src/customerShellGuard.test.js` still refuses another customer's URL before spawn.
+
+`npm test`: 854 passing. Client production build succeeded. `npm audit --omit=dev --audit-level=high` (root and `client`) reported 0 vulnerabilities.
+
+### Also recorded
+
+#107 was squash-merged on 2026-11-27 as `b476effbca3ee6ddeb1b7222d6732f42cd8900de`. Dependabot squash-merges on 2026-11-29: #108 lucide-react 1.80.0 (`bf3ce9f50a828e080381522d8a02035668dd6fd8`), #112 `@node-saml/node-saml` 5.2.0 (`641f71426b2d2f9cf1ea1ef368353f0000e3f429`), #110 `ai` 7.0.181 (`0d8ebaabdc253c672cd542566f4cfdc1217dabd7`).
 

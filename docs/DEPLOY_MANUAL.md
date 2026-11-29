@@ -121,19 +121,20 @@ On the Vercel project, Node must also be 18 or newer. `vercel project add` uses 
 
 The application and the operator CLIs read the variables below. Vercel also injects `VERCEL` and `VERCEL_ENV`; you do not set those yourself.
 
-The customer CLIs write only three variables, and only to **Production** and **Preview**: `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, and `SESSION_SECRET`. They never set `DEMO_PERSONA_SWITCHER`. They never set Vercel’s **Development** environment (`vercel env pull` / `vercel dev`). Local development uses your shell or a gitignored `.env`. On Preview, those copied Turso values are not the connection: Preview needs the separate database in section 4.2.1. Production is unchanged.
+`vercel:customer` writes the [§3.1 per-environment set](CUSTOMER-DEPLOY-PLAN.md#31-per-environment-secrets): production Turso URL and token on Production only, preview URL and token on Preview only, a separate `SESSION_SECRET` on each environment, and `PROCUREFLOW_TENANT` (the slug) on both. Secret rows use `vercel env add --sensitive`. The tenant name does not. The CLIs never set `DEMO_PERSONA_SWITCHER`. They never set Vercel’s **Development** environment (`vercel env pull` / `vercel dev`). Local development uses your shell or a gitignored `.env`. Preview connects with `TURSO_PREVIEW_*` (section 4.2.1), not with the production URL or token.
 
 `PROCUREFLOW_SECRET_SLUG` is an operator-shell label, not a Vercel variable and not a deployment requirement. `onboard:customer`, `turso:customer`, and `vercel:customer` do not write it. When the shell already holds `TURSO_AUTH_TOKEN`, `TURSO_PREVIEW_AUTH_TOKEN`, `SESSION_SECRET`, `PORTAL_TOKEN_SECRET`, `CRON_SECRET`, or `WEBHOOK_SIGNING_SECRET`, the label must equal `--slug` or the command exits before it starts Turso or Vercel. A `TURSO_DATABASE_URL` whose host is another customer (for example `procureflow-beta…` with `--slug acme`) is the same refusal, and the same rule applies to `TURSO_PREVIEW_DATABASE_URL` (`procureflow-<slug>-preview`) when that variable is set. The error names the variable and the slug. It does not print the secret, the token, or the URL.
 
 | Variable | Purpose | Required? | Vercel environments | Secret? | How it is produced |
 | --- | --- | --- | --- | --- | --- |
-| `TURSO_DATABASE_URL` | libSQL URL of this customer’s **production** database (usually `libsql://…`). | Required on Vercel Production. Required locally if you want Turso. Must be set together with the token. | **Production.** The customer CLIs still copy it to Preview. Preview does not connect with that copy. When it is present, its host is compared with the preview host. Not set on Development by the scripts. | Treat as sensitive. It names the database. | `turso db show procureflow-<slug> --url`, printed by `npm run turso:customer -- --apply`. |
-| `TURSO_AUTH_TOKEN` | Database token for the production URL. | Required on Production together with the URL. An org or platform JWT is the wrong kind and returns Turso HTTP 401 (the app surfaces that as 503). | **Production.** The CLIs still copy it to Preview. Preview does not connect with it. When it is present, it must differ from `TURSO_PREVIEW_AUTH_TOKEN`. Not set on Development by the scripts. | Yes. | `turso db tokens create procureflow-<slug>`. Not `turso auth token`. |
-| `TURSO_PREVIEW_DATABASE_URL` | libSQL URL of this customer’s **preview** database, `procureflow-<slug>-preview`. | Required when `VERCEL_ENV=preview`. | **Preview only.** Do not set it on Production. | Treat as sensitive. It names the database. | `turso db show procureflow-<slug>-preview --url`. Not created by the CLIs. |
-| `TURSO_PREVIEW_AUTH_TOKEN` | Database token for the preview URL. | Required on Preview together with the preview URL. | **Preview only.** | Yes. | `turso db tokens create procureflow-<slug>-preview`. |
+| `TURSO_DATABASE_URL` | libSQL URL of this customer’s **production** database (usually `libsql://…`). | Required on Vercel Production. Required locally if you want Turso. Must be set together with the token. | **Production only.** `vercel:customer` does not copy it to Preview. Not set on Development by the scripts. | Sensitive (`vercel env add --sensitive`). It names the database. | `turso db show procureflow-<slug> --url`, printed by `npm run turso:customer -- --apply`, or read again by `vercel:customer --apply` when the shell does not already hold it. |
+| `TURSO_AUTH_TOKEN` | Database token for the production URL. | Required on Production together with the URL. An org or platform JWT is the wrong kind and returns Turso HTTP 401 (the app surfaces that as 503). | **Production only.** Not copied to Preview. It must differ from `TURSO_PREVIEW_AUTH_TOKEN`. Not set on Development by the scripts. | Yes. Sensitive. | `turso db tokens create procureflow-<slug>`. Not `turso auth token`. |
+| `TURSO_PREVIEW_DATABASE_URL` | libSQL URL of this customer’s **preview** database, `procureflow-<slug>-preview`. | Required when `VERCEL_ENV=preview`. | **Preview only.** Do not set it on Production. | Sensitive. It names the database. | `turso db show procureflow-<slug>-preview --url`, run by `vercel:customer --apply` when the shell does not already hold it. |
+| `TURSO_PREVIEW_AUTH_TOKEN` | Database token for the preview URL. | Required on Preview together with the preview URL. | **Preview only.** | Yes. Sensitive. | `turso db tokens create procureflow-<slug>-preview`, run by `vercel:customer --apply`. |
 | `TURSO_PRODUCTION_DATABASE_URL` | The production libsql URL, used only to compare hosts. No token. | Optional. Set it on Preview when the production URL is not already there as `TURSO_DATABASE_URL`. A preview pair alone is enough to boot. | **Preview.** Optional on Production (ignored). | Treat as sensitive. It names the production database. | The same value as production `TURSO_DATABASE_URL`. |
 | `ALLOW_PREVIEW_PRODUCTION_DATABASE` | Escape hatch. The only value that does anything is the exact word `allow`. | Leave unset. `1` and `true` do nothing. Ignored when a valid preview database is configured. | Preview, and only if you accept Preview serving the production database because it has no valid preview database. The process logs an error every time it loads config. | No. | Do not set it for a customer. |
-| `SESSION_SECRET` | HMAC key for the `pf_session` cookie. | Required for a customer deploy, for Production, for Preview, and for `vercel dev`. At least 32 characters, and not the development default. A laptop `npm run dev` without `VERCEL` may omit it. `turso:customer`, `onboard:customer`, and `vercel:customer` refuse a shorter value already in the shell and do not print it. | Production and Preview. Also the Development environment when you run `vercel dev`. One value per customer project. Do not reuse it across customers. | Yes. | 32-byte hex (64 characters). `turso:customer --apply` mints one with `crypto.randomBytes(32)` unless `SESSION_SECRET` is already exported and at least 32 characters, in which case it **reuses** it and does not rotate. Or: `openssl rand -hex 32`. |
+| `SESSION_SECRET` | HMAC key for the `pf_session` cookie. | Required for a customer deploy, for Production, for Preview, and for `vercel dev`. At least 32 characters, and not the development default. A laptop `npm run dev` without `VERCEL` may omit it. `turso:customer`, `onboard:customer`, and `vercel:customer` refuse a shorter value already in the shell and do not print it. | Production and Preview, each with its own value. Also the Development environment when you run `vercel dev`. Do not reuse the production value on Preview, and do not reuse it across customers. | Yes. Sensitive. | 32-byte hex (64 characters). `vercel:customer --apply` mints one per environment. A shell value of at least 32 characters is used for Production only. Preview always gets a different mint. `turso:customer --apply` still mints the shell value unless one is already exported. Or: `openssl rand -hex 32`. |
+| `PROCUREFLOW_TENANT` | Customer slug for this deployment. | Written by `vercel:customer` on Production and Preview. The running app does not read it yet. | Production and Preview, same slug. Not a secret. | No. Plain env, not `--sensitive`. | The normalized `--slug`. |
 | `BOOTSTRAP_TOKEN` | Optional gate for `POST /api/auth/bootstrap`. | Leave unset. Unset disables that route (`403 bootstrap_disabled`) and is not required at boot. `/api/health` does not read it. A value shorter than 32 characters is ignored and warned at startup. The value is never logged. | Not written by the customer CLIs. Set it yourself only if you want the optional HTTP path, on Production (and Preview, if you use it there). | Yes. | 32-byte hex, same generator as `SESSION_SECRET`. The request sends it as `X-Bootstrap-Token`. `npm run bootstrap-admin` does not read it. |
 | `DEMO_PERSONA_SWITCHER` | Shows the header persona switcher when the value is `1`, `true`, or `yes`. Any other value, including unset, `0`, `false`, and `no`, leaves it off. | Optional. Leave unset on a live customer. | Do not set it for a real customer. The CLIs will not copy it to Vercel even if it is set in your shell. | No. | Set the shell variable yourself only for a training demo. |
 | `PROCUREMENT_DB_PATH` | SQLite file path. Used only when both Turso variables are unset. | Optional locally. Do **not** set it on Vercel. Serverless has no durable disk. | Leave unset on Vercel. | The file holds all P2P data. Do not commit it. | A path you choose, for example `server/data/acme.db`. Default is `server/data/procurement.db`. |
@@ -419,7 +420,7 @@ Dashboard fallback, if `project add` cannot run: Add New → Project, name `proc
 
 ### 5.2 Environment variables from the CLI
 
-Export the three secrets first (section 4.1). The Vercel command refuses to invent them.
+Dry-run prints the plan and does not call Vercel or Turso. `--apply` mints what Production and Preview still need. It does not copy a production secret onto Preview. The checklist is [CUSTOMER-DEPLOY-PLAN.md §3.1](CUSTOMER-DEPLOY-PLAN.md#31-per-environment-secrets).
 
 ```bash
 npm run vercel:customer -- --slug acme          # dry-run, no network
@@ -427,24 +428,28 @@ npm run vercel:customer -- --slug acme --apply
 npm run vercel:customer -- --slug acme --apply --rotate   # replace keys that already exist
 ```
 
-The shell must already contain this customer’s URL and token, and `PROCUREFLOW_SECRET_SLUG=acme` when a token or generated secret is set (section 4.1). `--apply` checks `vercel whoami`, ensures the project and link, then lists names with `vercel env ls production` and `vercel env ls preview`. That listing is not printed. Only names are read. Values are not read back.
+`PROCUREFLOW_SECRET_SLUG=acme` is required when a token or generated secret is already in the shell (section 4.1). A production URL and token already in the shell are used for Production only. Preview URL and token are read from `procureflow-acme-preview` when the shell does not already hold a distinct pair. `--apply` checks `vercel whoami`, ensures the project and link, then lists names with `vercel env ls production` and `vercel env ls preview`. That listing is not printed. Only names are read. Values are not read back.
 
-For each of the three keys and for both `production` and `preview`, a missing name is added without `--force`:
+A missing name is added without `--force`. Secrets use `--sensitive`. `PROCUREFLOW_TENANT` does not:
 
 ```bash
-printf '%s' "$TURSO_DATABASE_URL" | vercel env add TURSO_DATABASE_URL production --yes
-printf '%s' "$TURSO_DATABASE_URL" | vercel env add TURSO_DATABASE_URL preview --yes
-printf '%s' "$TURSO_AUTH_TOKEN"   | vercel env add TURSO_AUTH_TOKEN production --yes
-printf '%s' "$TURSO_AUTH_TOKEN"   | vercel env add TURSO_AUTH_TOKEN preview --yes
-printf '%s' "$SESSION_SECRET"     | vercel env add SESSION_SECRET production --yes
-printf '%s' "$SESSION_SECRET"     | vercel env add SESSION_SECRET preview --yes
+printf '%s' "$TURSO_DATABASE_URL" | vercel env add TURSO_DATABASE_URL production --yes --sensitive
+printf '%s' "$TURSO_AUTH_TOKEN"   | vercel env add TURSO_AUTH_TOKEN production --yes --sensitive
+printf '%s' "$SESSION_SECRET"     | vercel env add SESSION_SECRET production --yes --sensitive
+printf '%s' 'acme'                | vercel env add PROCUREFLOW_TENANT production --yes
+turso db show procureflow-acme-preview --url
+turso db tokens create procureflow-acme-preview
+printf '%s' '<preview url>'       | vercel env add TURSO_PREVIEW_DATABASE_URL preview --yes --sensitive
+printf '%s' '<preview token>'     | vercel env add TURSO_PREVIEW_AUTH_TOKEN preview --yes --sensitive
+printf '%s' '<other SESSION_SECRET>' | vercel env add SESSION_SECRET preview --yes --sensitive
+printf '%s' 'acme'                | vercel env add PROCUREFLOW_TENANT preview --yes
 ```
 
-The secret goes on stdin. It is not placed in the argument list. A key that is already present is reported and left untouched. `--rotate` is the only flag that adds `--force`, and it is how you replace a token or `SESSION_SECRET` on purpose (section 4.4). The command does not set `DEMO_PERSONA_SWITCHER`, `IDENTITY_PROVIDER`, `APP_BASE_URL`, `LOCAL_LOGIN`, or any `OIDC_*`, `SAML_*`, or `SSO_*` key, and it does not delete keys it does not write. SSO for this customer is section 3.1 and section 8.6.
+The secret goes on stdin. It is not placed in the argument list. The two `SESSION_SECRET` values are different, and each is at least 32 characters. A key that is already present is reported and left untouched. `--rotate` is the only flag that adds `--force`, and it is how you replace a token or `SESSION_SECRET` on purpose (section 4.4). The command does not set `DEMO_PERSONA_SWITCHER`, `IDENTITY_PROVIDER`, `APP_BASE_URL`, `LOCAL_LOGIN`, or any `OIDC_*`, `SAML_*`, or `SSO_*` key, and it does not delete keys it does not write. SSO for this customer is section 3.1 of this manual and section 8.6.
 
 ### 5.3 Environment variables from the dashboard
 
-Project → Settings → Environment Variables. Set `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, and `SESSION_SECRET` for **Production and Preview** (or All Environments). Leave `DEMO_PERSONA_SWITCHER` unset. If this customer uses SSO, add the keys from section 3.1 on the same two environments. Then Redeploy. Preview URLs stay broken if the variables exist only on Production. Saving env does not change a deployment that is already built.
+Project → Settings → Environment Variables. Set the Production column and the Preview column from [CUSTOMER-DEPLOY-PLAN.md §3.1](CUSTOMER-DEPLOY-PLAN.md#31-per-environment-secrets). Mark the secret rows Sensitive. Leave `PROCUREFLOW_TENANT` plain. Leave `DEMO_PERSONA_SWITCHER` unset. If this customer uses SSO, add the keys from section 3.1 of this manual on the same two environments. Then Redeploy. Do not paste the production URL, token, or `SESSION_SECRET` onto Preview. Saving env does not change a deployment that is already built.
 
 ### 5.4 Deploy and redeploy
 
@@ -517,7 +522,7 @@ Dry-run is the default. It prints the plan and does not call Turso, Vercel, or t
 `--apply` runs inside one process, in this order:
 
 1. Turso: create or reuse `procureflow-acme`, mint a database token, mint or reuse `SESSION_SECRET`.
-2. Vercel: create or reuse project `procureflow-acme`, link this checkout, write the three env vars to Production and Preview, redeploy, wait until that Production deployment is Ready.
+2. Vercel: create or reuse project `procureflow-acme`, link this checkout, write the separate Production and Preview secrets (section 5.2), redeploy, wait until that Production deployment is Ready.
 3. Provision: `db:migrate`, then the org skeleton (on by default), then the first admin if you passed both `--email` and `--password`.
 4. If you passed `--smoke`, HTTP checks against `https://procureflow-acme.vercel.app` (or `--base-url`). Smoke runs only after Ready, so it is not racing a build.
 
