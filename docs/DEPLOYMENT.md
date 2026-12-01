@@ -83,7 +83,7 @@ export PROCUREFLOW_SECRET_SLUG='<customer>'  # shell label, not a Vercel variabl
 
 **SQLite** — omit both Turso variables; optionally set `PROCUREMENT_DB_PATH`.
 
-On Vercel, `npm run vercel:customer -- --slug <customer> --apply` (dry-run first) writes separate secrets for Production and Preview. Production gets `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` from the production database. Preview gets `TURSO_PREVIEW_DATABASE_URL` and `TURSO_PREVIEW_AUTH_TOKEN` from `procureflow-<slug>-preview`. Each environment gets its own `SESSION_SECRET` (at least 32 characters). `PROCUREFLOW_TENANT` is the slug on both and is not sensitive. Secret rows use `vercel env add --sensitive`. The table is [CUSTOMER-DEPLOY-PLAN.md §3.1](CUSTOMER-DEPLOY-PLAN.md#31-per-environment-secrets). `PROCUREFLOW_SECRET_SLUG` must equal that slug when the shell already has a token or a generated secret (`SESSION_SECRET`, `PORTAL_TOKEN_SECRET`, `CRON_SECRET`, `WEBHOOK_SIGNING_SECRET`). A Turso host for a different customer, including `TURSO_PREVIEW_*` when set, exits before any Turso or Vercel process. The error names the variable and the slug and does not print the value. An existing Vercel key is left untouched unless you pass `--rotate` (`vercel env add` gets `--force` only then). Env changes do not apply to an already-built Preview — Redeploy.
+On Vercel, `npm run vercel:customer -- --slug <customer> --apply` (dry-run first) writes separate secrets for Production and Preview. Production gets `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` from the production database. Preview gets `TURSO_PREVIEW_DATABASE_URL` and `TURSO_PREVIEW_AUTH_TOKEN` from `procureflow-<slug>-preview`. Each environment gets its own `SESSION_SECRET`, `PORTAL_TOKEN_SECRET`, `CRON_SECRET`, and `WEBHOOK_SIGNING_SECRET` (each at least 32 characters). The portal, cron, and webhook secrets are minted and are not copied from the shell. `PROCUREFLOW_TENANT` is the slug on both and is not sensitive. Secret rows use `vercel env add --sensitive`. The table is [CUSTOMER-DEPLOY-PLAN.md §3.1](CUSTOMER-DEPLOY-PLAN.md#31-per-environment-secrets). `PROCUREFLOW_SECRET_SLUG` must equal that slug when the shell already has a token or a generated secret (`SESSION_SECRET`, `PORTAL_TOKEN_SECRET`, `CRON_SECRET`, `WEBHOOK_SIGNING_SECRET`). A Turso host for a different customer, including `TURSO_PREVIEW_*` when set, exits before any Turso or Vercel process. The error names the variable and the slug and does not print the value. An existing Vercel key is left untouched unless you pass `--rotate` (`vercel env add` gets `--force` only then). Env changes do not apply to an already-built Preview — Redeploy. The command does not add a cron and does not set `WEBHOOK_TARGET_URL` or `SOURCING_ENABLED`.
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
@@ -150,12 +150,12 @@ Existing users match a stored IdP subject (`user_identities`) or a verified emai
 
 ### 2.2 Integrations (API keys and webhooks) per customer
 
-API keys live in **this** customer’s database. Webhook delivery settings live in **this** deployment’s environment. `onboard:customer` and `vercel:customer` do not set `WEBHOOK_TARGET_URL` or `WEBHOOK_SIGNING_SECRET`. Do not put either value in git.
+API keys live in **this** customer’s database. Webhook delivery settings live in **this** deployment’s environment. `vercel:customer` mints `WEBHOOK_SIGNING_SECRET` separately on Production and Preview. `onboard:customer` and `vercel:customer` do not set `WEBHOOK_TARGET_URL`. Do not put either value in git.
 
 | Variable | Required | Notes |
 | --- | --- | --- |
 | `WEBHOOK_TARGET_URL` | To deliver webhooks | `https` URL of the ERP/AP receiver. `http` is accepted only for `localhost` / `127.0.0.1`. |
-| `WEBHOOK_SIGNING_SECRET` | To deliver webhooks | HMAC-SHA256 key. Generate a 32-byte hex string the same way as `SESSION_SECRET`. One value per customer. |
+| `WEBHOOK_SIGNING_SECRET` | To deliver webhooks | HMAC-SHA256 key. `vercel:customer --apply` mints a 32-byte hex string per environment and does not copy a shell value. Delivery also needs `WEBHOOK_TARGET_URL`. |
 
 Apply the tables with the usual migrate (no extra SQL file):
 

@@ -459,7 +459,7 @@ export function formatOnboardDryRun({
     '  If this directory is linked to a different project, --apply stops and does not retarget.',
     `  ${VERCEL_GITHUB_LIMIT}`,
     '',
-    'Step C — vercel:customer env + redeploy (Production uses Step A; Preview is a separate database and a separate SESSION_SECRET):',
+    'Step C — vercel:customer env + redeploy (Production uses Step A; Preview is a separate database. SESSION_SECRET, PORTAL_TOKEN_SECRET, CRON_SECRET, and WEBHOOK_SIGNING_SECRET are minted separately per environment):',
     ...vercelPlan.listEnv.map((cmd) => `  ${cmd.display}`),
     ...vercelPlan.envCommands.map((cmd) => `  ${cmd.display}`),
     `  ${vercelPlan.listProduction.display}`,

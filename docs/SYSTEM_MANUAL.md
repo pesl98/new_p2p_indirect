@@ -749,7 +749,7 @@ The HTTP body is `{ "id": "evt_<outbox id>", "type": "<event>", "created_at": "<
 
 **Config**
 
-`WEBHOOK_TARGET_URL` and `WEBHOOK_SIGNING_SECRET` are environment variables for this deployment only. They are not in `tenant_settings` or any other table. `GET /api/integrations/config` returns two booleans and `webhook_target_host`. `vercel:customer` does not set them. Set both on Production and Preview, then redeploy.
+`WEBHOOK_TARGET_URL` and `WEBHOOK_SIGNING_SECRET` are environment variables for this deployment only. They are not in `tenant_settings` or any other table. `GET /api/integrations/config` returns two booleans and `webhook_target_host`. `vercel:customer` mints a separate `WEBHOOK_SIGNING_SECRET` on Production and on Preview. It does not set `WEBHOOK_TARGET_URL`. Set the URL on both environments, then redeploy. Delivery stays off until both are set.
 
 `npm run db:migrate` or the next process start creates the tables, including `integration_invoice_links`, with `CREATE TABLE IF NOT EXISTS`, and `CREATE INDEX IF NOT EXISTS integration_invoice_links_invoice` on `invoice_id`. No separate migration file. An existing `integration_entity_links` table is not rebuilt and is not dropped. Supplier and catalog external ids stay on that table. Invoice external ids are only on `integration_invoice_links`.
 
@@ -904,7 +904,7 @@ Full env table: **[DEPLOYMENT.md](DEPLOYMENT.md)**. Keys (no values): [`.env.exa
 | `BCRYPT_ROUNDS` | Optional (default 10) |
 | `BASE_URL` | Smoke only |
 | `WEBHOOK_TARGET_URL` | Optional. HTTPS receiver for this customer. Not stored in the database. |
-| `WEBHOOK_SIGNING_SECRET` | Optional. HMAC key. Never returned. Not written by `vercel:customer`. |
+| `WEBHOOK_SIGNING_SECRET` | Optional. HMAC key. Never returned. `vercel:customer` mints a separate value on Production and on Preview. Delivery also needs `WEBHOOK_TARGET_URL`, which the CLIs do not set. |
 | `CURRENCY` | Optional. `EUR` (default) or `USD`. Anything else refuses to boot. Display locale `nl-NL`. Not written by the CLIs. |
 | `SOURCING_ENABLED` | Optional. `1`, `true`, or `yes` turns buyer RFQ drafts on. Unset leaves them off. Not written by the CLIs. Production only until a live RFQ. |
 | `SOURCING_PDF_MAX_BYTES` | Optional. RFQ PDF cap at or below 4 MiB. |

@@ -10,12 +10,15 @@
  *
  * Production and Preview do not share a secret. Production Turso URL and token
  * come from the production database. Preview URL and token come from
- * `<db>-preview`. SESSION_SECRET is minted independently for each environment
- * (at least 32 characters). PROCUREFLOW_TENANT is the slug on both, and it is
+ * `<db>-preview`. SESSION_SECRET, PORTAL_TOKEN_SECRET, CRON_SECRET, and
+ * WEBHOOK_SIGNING_SECRET are minted independently for each environment
+ * (at least 32 characters). The portal, cron, and webhook secrets are never
+ * taken from the shell. PROCUREFLOW_TENANT is the slug on both, and it is
  * not a secret. Secret values are written with `vercel env add --sensitive`.
  * A key that is already set is left untouched unless --rotate is passed.
  * A shell that holds another customer's Turso URL or an unlabeled secret is
- * refused before any Turso or Vercel process starts.
+ * refused before any Turso or Vercel process starts. This command does not
+ * add a cron and does not set WEBHOOK_TARGET_URL or SOURCING_ENABLED.
  *
  * Ready wait uses `vercel inspect <url-or-id> --json` (confirmed on Vercel CLI
  * 59.25.4). The CLI also has `inspect --wait`, but this command polls so the
@@ -42,6 +45,7 @@ import {
 } from './customerShellGuard.js';
 import { sameDatabaseHost } from './dbConfig.js';
 import { redactTursoUrl } from './provision.js';
+import { PORTAL_SECRET_MIN_LENGTH } from './sourcingPortalTokens.js';
 
 /** Production shell keys turso:customer still mints. Not the Preview Vercel set. */
 export const CUSTOMER_ENV_KEYS = Object.freeze([
@@ -55,10 +59,36 @@ export const TENANT_ENV_KEY = 'PROCUREFLOW_TENANT';
 export const VERCEL_ENV_TARGETS = Object.freeze(['production', 'preview']);
 
 /**
+ * Secrets minted per environment. A shell value is never written.
+ * PORTAL_TOKEN_SECRET shorter than PORTAL_SECRET_MIN_LENGTH is treated as
+ * unset (portal publish and the supplier portal return 503). CRON_SECRET is
+ * a bearer token compared in constant time; unset answers 401. WEBHOOK_SIGNING_SECRET
+ * is the HMAC-SHA256 key for X-ProcureFlow-Signature; unset skips delivery.
+ * None of the three imposes a format beyond a non-empty string. Each mint is
+ * 32-byte hex, which is at least 32 characters.
+ */
+export const APP_SECRET_KEYS = Object.freeze([
+  'PORTAL_TOKEN_SECRET',
+  'CRON_SECRET',
+  'WEBHOOK_SIGNING_SECRET'
+]);
+
+/** Floor for every minted app secret. Portal tokens also enforce their own minimum. */
+export const MIN_MINTED_APP_SECRET_LENGTH = 32;
+
+export function requiredAppSecretLength(key) {
+  if (key === 'PORTAL_TOKEN_SECRET') {
+    return Math.max(MIN_MINTED_APP_SECRET_LENGTH, PORTAL_SECRET_MIN_LENGTH);
+  }
+  return MIN_MINTED_APP_SECRET_LENGTH;
+}
+
+/**
  * Deploy 1 §3.1 values this command writes. Preview does not receive the
  * production Turso URL or token. PROCUREFLOW_TENANT is plain config.
- * PORTAL_TOKEN_SECRET, CRON_SECRET, and WEBHOOK_SIGNING_SECRET stay operator-set;
- * offboard still removes them when they are present.
+ * PORTAL_TOKEN_SECRET, CRON_SECRET, and WEBHOOK_SIGNING_SECRET are minted
+ * independently for Production and Preview. Offboard removes them when they
+ * are present.
  */
 export const CUSTOMER_ENV_BINDINGS = Object.freeze([
   Object.freeze({
@@ -78,6 +108,24 @@ export const CUSTOMER_ENV_BINDINGS = Object.freeze([
     target: 'production',
     sensitive: true,
     kind: 'session-production'
+  }),
+  Object.freeze({
+    key: 'PORTAL_TOKEN_SECRET',
+    target: 'production',
+    sensitive: true,
+    kind: 'portal-production'
+  }),
+  Object.freeze({
+    key: 'CRON_SECRET',
+    target: 'production',
+    sensitive: true,
+    kind: 'cron-production'
+  }),
+  Object.freeze({
+    key: 'WEBHOOK_SIGNING_SECRET',
+    target: 'production',
+    sensitive: true,
+    kind: 'webhook-production'
   }),
   Object.freeze({
     key: TENANT_ENV_KEY,
@@ -102,6 +150,24 @@ export const CUSTOMER_ENV_BINDINGS = Object.freeze([
     target: 'preview',
     sensitive: true,
     kind: 'session-preview'
+  }),
+  Object.freeze({
+    key: 'PORTAL_TOKEN_SECRET',
+    target: 'preview',
+    sensitive: true,
+    kind: 'portal-preview'
+  }),
+  Object.freeze({
+    key: 'CRON_SECRET',
+    target: 'preview',
+    sensitive: true,
+    kind: 'cron-preview'
+  }),
+  Object.freeze({
+    key: 'WEBHOOK_SIGNING_SECRET',
+    target: 'preview',
+    sensitive: true,
+    kind: 'webhook-preview'
   }),
   Object.freeze({
     key: TENANT_ENV_KEY,
@@ -181,17 +247,26 @@ Usage:
   --help, -h            Show this help
 
 Per environment (secrets are not copied from Production to Preview):
-  Production  TURSO_DATABASE_URL, TURSO_AUTH_TOKEN, SESSION_SECRET
+  Production  TURSO_DATABASE_URL, TURSO_AUTH_TOKEN, SESSION_SECRET,
+              PORTAL_TOKEN_SECRET, CRON_SECRET, WEBHOOK_SIGNING_SECRET
               (vercel env add --sensitive)
               ${TENANT_ENV_KEY}=<slug> (plain; no --sensitive)
   Preview     TURSO_PREVIEW_DATABASE_URL, TURSO_PREVIEW_AUTH_TOKEN,
-              SESSION_SECRET (vercel env add --sensitive; minted separately,
-              >= ${MIN_SESSION_SECRET_LENGTH} characters)
+              SESSION_SECRET, PORTAL_TOKEN_SECRET, CRON_SECRET,
+              WEBHOOK_SIGNING_SECRET (vercel env add --sensitive; each
+              secret minted separately, >= ${MIN_SESSION_SECRET_LENGTH} characters)
               ${TENANT_ENV_KEY}=<slug> (plain; no --sensitive)
   SESSION_SECRET is minted independently for each environment. A shell
   SESSION_SECRET that is already set and at least ${MIN_SESSION_SECRET_LENGTH} characters
   is used for Production only. Preview always gets a different value.
   A shorter shell SESSION_SECRET is refused and is not printed.
+  PORTAL_TOKEN_SECRET, CRON_SECRET, and WEBHOOK_SIGNING_SECRET are minted
+  independently for each environment (32-byte hex, at least
+  ${MIN_MINTED_APP_SECRET_LENGTH} characters). A shell value of those three
+  is never written. An unlabeled shell value is refused before any process
+  starts and is not printed.
+  This command does not add a cron and does not set WEBHOOK_TARGET_URL
+  or SOURCING_ENABLED.
   Generate: openssl rand -hex 32
 
 Shell guard (before any Turso or Vercel process): TURSO_DATABASE_URL, when
@@ -438,8 +513,52 @@ export function mintSessionSecrets({
 }
 
 /**
- * Pair Production and Preview values. Refuses a preview URL, token, or
- * SESSION_SECRET that equals the production one. Does not print the values.
+ * Mint PORTAL_TOKEN_SECRET, CRON_SECRET, and WEBHOOK_SIGNING_SECRET for the
+ * environments in `targetsByKey`. Does not read the shell. Each value is
+ * 32-byte hex and is distinct from the others in this mint and from `avoid`
+ * (the session secrets written in the same run). An empty target list mints
+ * nothing. Values are not returned in the error message.
+ */
+export function mintAppSecrets({
+  targetsByKey = new Map(),
+  avoid = [],
+  randomBytesFn = randomBytes
+} = {}) {
+  const used = new Set(avoid.map((value) => asTrimmed(value)).filter(Boolean));
+  const values = new Map();
+  for (const key of APP_SECRET_KEYS) {
+    const targets = targetsByKey instanceof Map
+      ? (targetsByKey.get(key) || [])
+      : (targetsByKey[key] || []);
+    const minLength = requiredAppSecretLength(key);
+    for (const target of targets) {
+      let value = '';
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const candidate = randomBytesFn(32).toString('hex');
+        if (candidate.length >= minLength && !used.has(candidate)) {
+          value = candidate;
+          used.add(candidate);
+          break;
+        }
+      }
+      if (!value) {
+        return {
+          ok: false,
+          message: `Could not mint a ${target} ${key} of at least ${minLength} characters, `
+            + 'distinct from the other secrets in this run. Nothing was written. '
+            + 'Values were not printed.'
+        };
+      }
+      values.set(`${key}\0${target}`, value);
+    }
+  }
+  return { ok: true, values };
+}
+
+/**
+ * Pair Production and Preview values. Refuses a preview URL, token, session
+ * secret, or minted app secret that equals the production one, and an app
+ * secret that equals a session secret. Does not print the values.
  */
 export function assignPerEnvironmentSecrets({
   slug,
@@ -448,7 +567,13 @@ export function assignPerEnvironmentSecrets({
   previewUrl,
   previewToken,
   productionSession,
-  previewSession
+  previewSession,
+  productionPortal,
+  previewPortal,
+  productionCron,
+  previewCron,
+  productionWebhook,
+  previewWebhook
 } = {}) {
   const problems = [];
   if (!asTrimmed(productionUrl) || !asTrimmed(productionToken)) {
@@ -486,6 +611,32 @@ export function assignPerEnvironmentSecrets({
   ) {
     problems.push('Preview database URL names the same host as the production database.');
   }
+  const appPairs = [
+    ['PORTAL_TOKEN_SECRET', productionPortal, previewPortal],
+    ['CRON_SECRET', productionCron, previewCron],
+    ['WEBHOOK_SIGNING_SECRET', productionWebhook, previewWebhook]
+  ];
+  const sessionValues = [asTrimmed(productionSession), asTrimmed(previewSession)].filter(Boolean);
+  for (const [key, productionValue, previewValue] of appPairs) {
+    const productionText = asTrimmed(productionValue);
+    const previewText = asTrimmed(previewValue);
+    const minLength = requiredAppSecretLength(key);
+    if (productionText.length < minLength) {
+      problems.push(`Production ${key} must be at least ${minLength} characters.`);
+    }
+    if (previewText.length < minLength) {
+      problems.push(`Preview ${key} must be at least ${minLength} characters.`);
+    }
+    if (productionText && productionText === previewText) {
+      problems.push(`Preview ${key} matches the production ${key}.`);
+    }
+    if (productionText && sessionValues.includes(productionText)) {
+      problems.push(`Production ${key} matches a SESSION_SECRET.`);
+    }
+    if (previewText && sessionValues.includes(previewText)) {
+      problems.push(`Preview ${key} matches a SESSION_SECRET.`);
+    }
+  }
   if (problems.length) {
     return {
       ok: false,
@@ -497,9 +648,15 @@ export function assignPerEnvironmentSecrets({
     'production-url': productionUrl,
     'production-token': productionToken,
     'session-production': productionSession,
+    'portal-production': productionPortal,
+    'cron-production': productionCron,
+    'webhook-production': productionWebhook,
     'preview-url': previewUrl,
     'preview-token': previewToken,
     'session-preview': previewSession,
+    'portal-preview': previewPortal,
+    'cron-preview': previewCron,
+    'webhook-preview': previewWebhook,
     tenant
   };
   return {
@@ -1004,6 +1161,12 @@ export function describeReadyEnv(env = process.env) {
   lines.push(secret
     ? `  SESSION_SECRET         set  (length ${secret.length}, not printed; Production only)`
     : '  SESSION_SECRET         unset (minted separately for Production and Preview on --apply)');
+  for (const key of APP_SECRET_KEYS) {
+    const value = asTrimmed(env[key]);
+    lines.push(value
+      ? `  ${key}  set in this shell (length ${value.length}, not printed; not copied to Vercel)`
+      : `  ${key}  unset (minted separately for Production and Preview on --apply)`);
+  }
   const slugLabel = asTrimmed(env[SECRET_SLUG_ENV]);
   const slugShown = slugLabel && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(slugLabel) && slugLabel.length <= 48
     ? slugLabel.toLowerCase()
@@ -1019,7 +1182,16 @@ export function describeReadyEnv(env = process.env) {
   return lines.join('\n');
 }
 
+function mintedAppKey(kind) {
+  if (kind === 'portal-production' || kind === 'portal-preview') return 'PORTAL_TOKEN_SECRET';
+  if (kind === 'cron-production' || kind === 'cron-preview') return 'CRON_SECRET';
+  if (kind === 'webhook-production' || kind === 'webhook-preview') return 'WEBHOOK_SIGNING_SECRET';
+  return null;
+}
+
 function bindingSource(binding, { slug, dbName, previewDb }) {
+  const appKey = mintedAppKey(binding.kind);
+  if (appKey) return `"<minted ${binding.target} ${appKey}>"`;
   if (binding.kind === 'tenant') return `'${slug}'`;
   if (binding.kind === 'session-preview') return '"<minted preview SESSION_SECRET>"';
   if (binding.kind === 'session-production') return '"$SESSION_SECRET"';
@@ -1032,6 +1204,12 @@ function bindingSource(binding, { slug, dbName, previewDb }) {
 }
 
 function bindingChecklist(binding, { slug, previewDb }) {
+  const appKey = mintedAppKey(binding.kind);
+  if (appKey) {
+    const minLength = requiredAppSecretLength(appKey);
+    const distinct = binding.target === 'preview' ? ', different from production' : '';
+    return `  [ ] Set ${appKey} on ${binding.target} (sensitive; minted${distinct}, at least ${minLength} characters, not taken from the shell)`;
+  }
   if (binding.kind === 'tenant') {
     return `  [ ] Set ${TENANT_ENV_KEY}=${slug} on ${binding.target} (plain config, both environments)`;
   }
@@ -1128,7 +1306,9 @@ export function formatDryRunReport({
     `Suggested URL:  ${plan.baseUrl}`,
     '',
     'Shell env (values not printed). Missing Turso values are read on --apply.',
-    'SESSION_SECRET is minted per environment on --apply. Dry-run does not mint.',
+    'SESSION_SECRET, PORTAL_TOKEN_SECRET, CRON_SECRET, and WEBHOOK_SIGNING_SECRET',
+    'are minted per environment on --apply. The portal, cron, and webhook secrets',
+    'are not taken from the shell. Dry-run does not mint and does not print values.',
     describeReadyEnv(env),
     '',
     'Checklist (separate Production and Preview secrets):',
@@ -1737,6 +1917,32 @@ export async function runVercelCustomerCli({
     write(stderr, 'Preview database URL names the same host as the production database. No environment variable was written. The URL was not printed.\n');
     return 1;
   }
+  const appTargets = new Map();
+  for (const key of APP_SECRET_KEYS) {
+    const targets = VERCEL_ENV_TARGETS.filter((target) => willWrite(key, target));
+    if (targets.length) appTargets.set(key, targets);
+  }
+  const appSecrets = new Map();
+  if (appTargets.size) {
+    const avoid = [productionSession, previewSession];
+    for (const key of APP_SECRET_KEYS) {
+      const shellValue = asTrimmed(env[key]);
+      if (shellValue) avoid.push(shellValue);
+    }
+    const mintedApps = mintAppSecrets({
+      targetsByKey: appTargets,
+      avoid,
+      randomBytesFn
+    });
+    if (!mintedApps.ok) {
+      write(stderr, `${mintedApps.message}\n`);
+      return 1;
+    }
+    for (const [mapKey, value] of mintedApps.values) {
+      appSecrets.set(mapKey, value);
+      noteSecret(value);
+    }
+  }
   const valueByCommand = new Map([
     [`TURSO_DATABASE_URL\0production`, productionUrl],
     [`TURSO_AUTH_TOKEN\0production`, productionToken],
@@ -1747,6 +1953,9 @@ export async function runVercelCustomerCli({
     [`SESSION_SECRET\0preview`, previewSession],
     [`${TENANT_ENV_KEY}\0preview`, slug]
   ]);
+  for (const [mapKey, value] of appSecrets) {
+    valueByCommand.set(mapKey, value);
+  }
 
   const skippedKeys = [];
   let wroteEnv = false;
