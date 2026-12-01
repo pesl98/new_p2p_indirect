@@ -923,7 +923,7 @@ No production database, Vercel env, or Turso database is touched by this change.
 
 **Goal:** `vercel:customer` mints `PORTAL_TOKEN_SECRET`, `CRON_SECRET`, and `WEBHOOK_SIGNING_SECRET` per environment, so supplier portal tokens, the sourcing tick, and outbound webhook signing are not left unset after install.
 
-**PR:** opened with this change.
+**PR:** https://github.com/pesl98/new_p2p_indirect/pull/115 (#115).
 
 **Status:** open.
 
