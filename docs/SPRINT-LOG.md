@@ -90,6 +90,9 @@ These merged feature PRs are context, not part of the daily program. The log bel
 | — | 2026-11-29 | Dependabot: @node-saml/node-saml 5.2.0 | [#112](https://github.com/pesl98/new_p2p_indirect/pull/112) | Bump @node-saml/node-saml from 5.1.0 to 5.2.0 | `641f71426b2d2f9cf1ea1ef368353f0000e3f429` | merged |
 | — | 2026-11-29 | Dependabot: ai 7.0.181 | [#110](https://github.com/pesl98/new_p2p_indirect/pull/110) | Bump ai from 7.0.140 to 7.0.181 | `0d8ebaabdc253c672cd542566f4cfdc1217dabd7` | merged |
 | — | 2026-11-29 | Per-environment secrets in `vercel:customer`: separate Production and Preview values, sensitive flag, `PROCUREFLOW_TENANT` on both | [#113](https://github.com/pesl98/new_p2p_indirect/pull/113) | Deploy 1 §3.1: per-environment Vercel secrets | `89cee42b7cf63d7ae93665723bfb9affcbf092ad` | merged |
+| — | 2026-12-01 | Docs-only record of #113 as merged | [#114](https://github.com/pesl98/new_p2p_indirect/pull/114) | Record the per-environment secrets sprint as merged | `2eb185e22508594cc707d7b05ac1ea8fd49db000` | merged |
+| — | 2026-12-01 | Dependabot: @vercel/functions 3.11.4 | [#111](https://github.com/pesl98/new_p2p_indirect/pull/111) | Bump @vercel/functions from 3.10.6 to 3.11.4 | `b7b00b3630ee790d1fc92ff7e8a7cce1af00ea40` | merged |
+| — | 2026-12-01 | Deploy 1: mint `PORTAL_TOKEN_SECRET`, `CRON_SECRET`, and `WEBHOOK_SIGNING_SECRET` per environment in `vercel:customer` | [#115](https://github.com/pesl98/new_p2p_indirect/pull/115) | Mint portal, cron, and webhook secrets in vercel:customer | `5344c76ec27af8ad2d2185ead3f663dd5cad4ca1` | merged |
 
 ## Sprint 1 — Full authorization rewrite
 
@@ -925,7 +928,9 @@ No production database, Vercel env, or Turso database is touched by this change.
 
 **PR:** https://github.com/pesl98/new_p2p_indirect/pull/115 (#115).
 
-**Status:** open.
+**Merge SHA:** `5344c76ec27af8ad2d2185ead3f663dd5cad4ca1` (squash-merged 2026-12-01).
+
+**Status:** merged.
 
 ### What changed
 
