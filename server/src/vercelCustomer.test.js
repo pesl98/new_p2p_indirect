@@ -613,7 +613,10 @@ describe('vercel:customer CLI (no live Vercel)', () => {
     assert.deepEqual(calls[2], projectLinkArgv('procureflow-acme'));
     const envIndex = calls.findIndex((args) => args[0] === 'env');
     assert.ok(envIndex > 2);
-    assert.equal(calls.filter((args) => args[0] === 'env' && args[1] === 'add').length, 8);
+    assert.equal(
+      calls.filter((args) => args[0] === 'env' && args[1] === 'add').length,
+      CUSTOMER_ENV_BINDINGS.length
+    );
     assert.equal(calls.filter((args) => args[0] === 'env' && args[1] === 'ls').length, 2);
     assert.equal(calls.some((args) => args.includes('--force')), false);
     assert.match(stdout.text, /Ensuring Vercel project procureflow-acme/);
@@ -1249,9 +1252,15 @@ describe('helpers', () => {
     const adds = calls.filter((args) => args[1] === 'add');
     assert.deepEqual(adds, [
       ['env', 'add', 'TURSO_AUTH_TOKEN', 'production', '--yes', '--sensitive'],
+      ['env', 'add', 'PORTAL_TOKEN_SECRET', 'production', '--yes', '--sensitive'],
+      ['env', 'add', 'CRON_SECRET', 'production', '--yes', '--sensitive'],
+      ['env', 'add', 'WEBHOOK_SIGNING_SECRET', 'production', '--yes', '--sensitive'],
       ['env', 'add', TENANT_ENV_KEY, 'production', '--yes'],
       ['env', 'add', 'TURSO_PREVIEW_DATABASE_URL', 'preview', '--yes', '--sensitive'],
       ['env', 'add', 'SESSION_SECRET', 'preview', '--yes', '--sensitive'],
+      ['env', 'add', 'PORTAL_TOKEN_SECRET', 'preview', '--yes', '--sensitive'],
+      ['env', 'add', 'CRON_SECRET', 'preview', '--yes', '--sensitive'],
+      ['env', 'add', 'WEBHOOK_SIGNING_SECRET', 'preview', '--yes', '--sensitive'],
       ['env', 'add', TENANT_ENV_KEY, 'preview', '--yes']
     ]);
     assert.equal(adds.some((args) => args.includes('--force')), false);
@@ -1450,7 +1459,13 @@ describe('per-environment secret assignment', () => {
       previewUrl: 'libsql://procureflow-acme-preview.turso.io',
       previewToken: 'preview-token-value-yyyy',
       productionSession: 'p'.repeat(32),
-      previewSession: 'q'.repeat(32)
+      previewSession: 'q'.repeat(32),
+      productionPortal: 'r'.repeat(32),
+      previewPortal: 's'.repeat(32),
+      productionCron: 't'.repeat(32),
+      previewCron: 'u'.repeat(32),
+      productionWebhook: 'v'.repeat(32),
+      previewWebhook: 'w'.repeat(32)
     };
     const ok = assignPerEnvironmentSecrets(base);
     assert.equal(ok.ok, true);
@@ -1469,6 +1484,382 @@ describe('per-environment secret assignment', () => {
     assert.equal(sameSession.ok, false);
     assert.match(sameSession.message, /SESSION_SECRET/);
     assert.equal(sameSession.message.includes('p'.repeat(32)), false);
+    const samePortal = assignPerEnvironmentSecrets({ ...base, previewPortal: base.productionPortal });
+    assert.equal(samePortal.ok, false);
+    assert.match(samePortal.message, /PORTAL_TOKEN_SECRET/);
+    assert.equal(samePortal.message.includes('r'.repeat(32)), false);
+    const portalMatchesSession = assignPerEnvironmentSecrets({
+      ...base,
+      productionPortal: base.productionSession
+    });
+    assert.equal(portalMatchesSession.ok, false);
+    assert.match(portalMatchesSession.message, /PORTAL_TOKEN_SECRET matches a SESSION_SECRET/);
+    assert.equal(portalMatchesSession.message.includes('p'.repeat(32)), false);
+  });
+});
+
+describe('minted portal, cron, and webhook secrets', () => {
+  const APP_KEYS = ['PORTAL_TOKEN_SECRET', 'CRON_SECRET', 'WEBHOOK_SIGNING_SECRET'];
+
+  function stdoutFor(args, listStdout) {
+    if (args[0] === 'whoami') return 'operator\n';
+    if (args[0] === 'env' && args[1] === 'ls') {
+      return listStdout ? listStdout(args[2]) : 'No Environment Variables found\n';
+    }
+    if (args[0] === 'env' && args[1] === 'add') return `Created ${args.join(' ')}\n`;
+    if (args[0] === 'ls') {
+      return JSON.stringify([{ uid: 'dpl_acme123', url: 'procureflow-acme.vercel.app' }]);
+    }
+    if (args[0] === 'redeploy') return 'https://procureflow-acme-abc123.vercel.app\n';
+    if (args[0] === 'inspect') return inspectJson('READY');
+    throw new Error(`unexpected spawn ${args.join(' ')}`);
+  }
+
+  function applySpawn({ calls, stdinValues, listStdout, onDb } = {}) {
+    return (command, args) => {
+      calls.push({ command, args: [...args] });
+      if (args[0] === 'db') {
+        if (onDb) return onDb(args);
+        return answerTurso(args, {
+          onStdin(data) {
+            stdinValues.push({ args: [...args], data: String(data || '') });
+          }
+        });
+      }
+      if (args[0] === 'env' && args[1] === 'ls' && listStdout === 'forbid') {
+        throw new Error('env ls should not run');
+      }
+      const child = fakeChild({
+        stdout: stdoutFor(args, listStdout === 'forbid' ? null : listStdout),
+        onStdin(data) {
+          const text = data == null ? '' : String(data);
+          stdinValues.push({ args: [...args], data: text });
+          if (text) {
+            child.stdout.emit('data', `stdout-echo ${text}`);
+            child.stderr.emit('data', `stderr-echo ${text}`);
+          }
+        }
+      });
+      return child;
+    };
+  }
+
+  function assertSecretAbsent(text, calls, value) {
+    assert.equal(text.includes(value), false);
+    assert.equal(calls.some((call) => call.args.some((arg) => String(arg).includes(value))), false);
+  }
+
+  test('empty shell adds all three keys on both environments, sensitive, distinct, and unprinted', async () => {
+    const calls = [];
+    const stdinValues = [];
+    const link = linkedProjectFs('procureflow-acme');
+    const { stdout, stderr } = captureStreams();
+    let draw = 0;
+    const code = await runVercelCustomerCli({
+      argv: ['--slug', 'acme', '--apply'],
+      env: {},
+      cwd: '/tmp/linked-acme',
+      stdout,
+      stderr,
+      existsSync: link.existsSync,
+      readFileSync: link.readFileSync,
+      randomBytesFn(size) {
+        draw += 1;
+        return Buffer.alloc(size, draw);
+      },
+      spawnFn: applySpawn({ calls, stdinValues })
+    });
+    assert.equal(code, 0, stderr.text);
+    const added = stdinValues.filter((row) => row.args[1] === 'add');
+    const stdinFor = (key, target) => added.find((row) => row.args[2] === key && row.args[3] === target).data;
+    const sessions = [
+      stdinFor('SESSION_SECRET', 'production'),
+      stdinFor('SESSION_SECRET', 'preview')
+    ];
+    assert.notEqual(sessions[0], sessions[1]);
+    const minted = [];
+    for (const key of APP_KEYS) {
+      for (const target of ['production', 'preview']) {
+        const value = stdinFor(key, target);
+        const argv = added.find((row) => row.args[2] === key && row.args[3] === target).args;
+        assert.ok(value.length >= 32, `${key} ${target}`);
+        assert.equal(argv.includes('--sensitive'), true, argv.join(' '));
+        assert.equal(argv.includes('--force'), false, argv.join(' '));
+        minted.push(value);
+      }
+      assert.notEqual(stdinFor(key, 'production'), stdinFor(key, 'preview'));
+    }
+    const unique = new Set([...sessions, ...minted]);
+    assert.equal(unique.size, sessions.length + minted.length);
+    const echoed = `${stdout.text}\n${stderr.text}`;
+    for (const value of unique) {
+      assertSecretAbsent(echoed, calls, value);
+    }
+    assert.match(stdout.text, /\[redacted\]/);
+  });
+
+  test('existing portal, cron, and webhook keys are not added without --rotate', async () => {
+    const planted = {
+      PORTAL_TOKEN_SECRET: 'planted-portal-secret-value-do-not-print-01',
+      CRON_SECRET: 'planted-cron-secret-value-do-not-print-012345',
+      WEBHOOK_SIGNING_SECRET: 'planted-webhook-secret-value-do-not-print-01'
+    };
+    const calls = [];
+    const stdinValues = [];
+    const link = linkedProjectFs('procureflow-acme');
+    const { stdout, stderr } = captureStreams();
+    const code = await runVercelCustomerCli({
+      argv: ['--slug', 'acme', '--apply'],
+      env: readyEnv(),
+      cwd: '/tmp/linked-acme',
+      stdout,
+      stderr,
+      existsSync: link.existsSync,
+      readFileSync: link.readFileSync,
+      spawnFn: applySpawn({
+        calls,
+        stdinValues,
+        listStdout(target) {
+          return JSON.stringify(APP_KEYS.map((key) => ({
+            key,
+            value: planted[key],
+            target
+          })));
+        }
+      })
+    });
+    assert.equal(code, 0, stderr.text);
+    const adds = calls.filter((call) => call.args[1] === 'add');
+    for (const key of APP_KEYS) {
+      assert.equal(adds.some((call) => call.args[2] === key), false, key);
+    }
+    assert.equal(adds.some((call) => call.args.includes('--force')), false);
+    const echoed = `${stdout.text}\n${stderr.text}`;
+    for (const value of Object.values(planted)) {
+      assertSecretAbsent(echoed, calls, value);
+    }
+    assert.match(stdout.text, /PORTAL_TOKEN_SECRET is already set on production/);
+    assert.match(stdout.text, /CRON_SECRET is already set on preview/);
+    assert.match(stdout.text, /WEBHOOK_SIGNING_SECRET is already set on production/);
+    assert.match(stdout.text, /The value was not read/);
+  });
+
+  test('a second apply where every key exists mints and writes nothing', async () => {
+    const calls = [];
+    const stdinValues = [];
+    const link = linkedProjectFs('procureflow-acme');
+    const { stdout, stderr } = captureStreams();
+    const namesFor = (target) => JSON.stringify(
+      CUSTOMER_ENV_BINDINGS.filter((binding) => binding.target === target).map((binding) => ({
+        key: binding.key
+      }))
+    );
+    const code = await runVercelCustomerCli({
+      argv: ['--slug', 'acme', '--apply'],
+      env: {},
+      cwd: '/tmp/linked-acme',
+      stdout,
+      stderr,
+      existsSync: link.existsSync,
+      readFileSync: link.readFileSync,
+      randomBytesFn() {
+        throw new Error('should not mint');
+      },
+      spawnFn: applySpawn({
+        calls,
+        stdinValues,
+        listStdout: namesFor,
+        onDb() {
+          throw new Error('should not read Turso');
+        }
+      })
+    });
+    assert.equal(code, 0, stderr.text);
+    assert.equal(calls.some((call) => call.args[1] === 'add'), false);
+    assert.equal(calls.some((call) => call.command === 'turso'), false);
+    assert.equal(stdinValues.some((row) => row.args[1] === 'add'), false);
+    assert.match(stdout.text, /left untouched/);
+  });
+
+  test('--rotate passes --force when replacing the three minted secrets', async () => {
+    const calls = [];
+    const stdinValues = [];
+    const link = linkedProjectFs('procureflow-acme');
+    const { stdout, stderr } = captureStreams();
+    let draw = 20;
+    const code = await runVercelCustomerCli({
+      argv: ['--slug', 'acme', '--apply', '--rotate'],
+      env: readyEnv(),
+      cwd: '/tmp/linked-acme',
+      stdout,
+      stderr,
+      existsSync: link.existsSync,
+      readFileSync: link.readFileSync,
+      randomBytesFn(size) {
+        draw += 1;
+        return Buffer.alloc(size, draw);
+      },
+      spawnFn: applySpawn({ calls, stdinValues, listStdout: 'forbid' })
+    });
+    assert.equal(code, 0, stderr.text);
+    const added = stdinValues.filter((row) => row.args[1] === 'add');
+    const stdinFor = (key, target) => added.find((row) => row.args[2] === key && row.args[3] === target).data;
+    const sessions = [
+      stdinFor('SESSION_SECRET', 'production'),
+      stdinFor('SESSION_SECRET', 'preview')
+    ];
+    assert.equal(sessions[0], readyEnv().SESSION_SECRET);
+    assert.notEqual(sessions[1], sessions[0]);
+    const minted = [];
+    for (const key of APP_KEYS) {
+      for (const target of ['production', 'preview']) {
+        const row = added.find((item) => item.args[2] === key && item.args[3] === target);
+        assert.ok(row, `${key} ${target}`);
+        assert.equal(row.args.includes('--force'), true, row.args.join(' '));
+        assert.equal(row.args.includes('--sensitive'), true, row.args.join(' '));
+        assert.ok(row.data.length >= 32);
+        minted.push(row.data);
+      }
+      assert.notEqual(stdinFor(key, 'production'), stdinFor(key, 'preview'));
+    }
+    const echoed = `${stdout.text}\n${stderr.text}`;
+    for (const value of minted) assertSecretAbsent(echoed, calls, value);
+    assert.equal(calls.some((call) => call.args[0] === 'env' && call.args[1] === 'ls'), false);
+    assert.match(stdout.text, /\[redacted\]/);
+  });
+
+  test('a shell-set portal, cron, or webhook secret is refused before spawn', async () => {
+    const shellValues = {
+      PORTAL_TOKEN_SECRET: 'shell-portal-secret-do-not-print-0123456789',
+      CRON_SECRET: 'shell-cron-secret-do-not-print-0123456789abcd',
+      WEBHOOK_SIGNING_SECRET: 'shell-webhook-secret-do-not-print-0123456789'
+    };
+    for (const [key, value] of Object.entries(shellValues)) {
+      let spawned = false;
+      const { stdout, stderr } = captureStreams();
+      const code = await runVercelCustomerCli({
+        argv: ['--slug', 'acme', '--apply'],
+        env: { [key]: value },
+        stdout,
+        stderr,
+        spawnFn() {
+          spawned = true;
+          throw new Error('should not spawn');
+        }
+      });
+      assert.notEqual(code, 0, key);
+      assert.equal(spawned, false, key);
+      assert.match(stderr.text, new RegExp(key));
+      assert.match(stderr.text, /PROCUREFLOW_SECRET_SLUG is unset, not acme/);
+      assert.match(stderr.text, /No Turso or Vercel command was run/);
+      assert.equal(stdout.text.includes(value), false, key);
+      assert.equal(stderr.text.includes(value), false, key);
+    }
+
+    let spawned = false;
+    const { stdout, stderr } = captureStreams();
+    const code = await runVercelCustomerCli({
+      argv: ['--slug', 'acme', '--apply'],
+      env: { ...shellValues, PROCUREFLOW_SECRET_SLUG: 'beta' },
+      stdout,
+      stderr,
+      spawnFn() {
+        spawned = true;
+        throw new Error('should not spawn');
+      }
+    });
+    assert.notEqual(code, 0);
+    assert.equal(spawned, false);
+    assert.match(stderr.text, /PORTAL_TOKEN_SECRET/);
+    assert.match(stderr.text, /CRON_SECRET/);
+    assert.match(stderr.text, /WEBHOOK_SIGNING_SECRET/);
+    assert.match(stderr.text, /not acme/);
+    for (const value of Object.values(shellValues)) {
+      assert.equal(`${stdout.text}\n${stderr.text}`.includes(value), false);
+    }
+  });
+
+  test('a labeled shell value is not copied onto either environment', async () => {
+    const shellValues = {
+      PORTAL_TOKEN_SECRET: 'labeled-portal-secret-do-not-copy-0123456789ab',
+      CRON_SECRET: 'labeled-cron-secret-do-not-copy-0123456789abcd',
+      WEBHOOK_SIGNING_SECRET: 'labeled-webhook-secret-do-not-copy-0123456789'
+    };
+    const calls = [];
+    const stdinValues = [];
+    const link = linkedProjectFs('procureflow-acme');
+    const { stdout, stderr } = captureStreams();
+    let draw = 40;
+    const code = await runVercelCustomerCli({
+      argv: ['--slug', 'acme', '--apply'],
+      env: { ...shellValues, PROCUREFLOW_SECRET_SLUG: 'acme' },
+      cwd: '/tmp/linked-acme',
+      stdout,
+      stderr,
+      existsSync: link.existsSync,
+      readFileSync: link.readFileSync,
+      randomBytesFn(size) {
+        draw += 1;
+        return Buffer.alloc(size, draw);
+      },
+      spawnFn: applySpawn({ calls, stdinValues })
+    });
+    assert.equal(code, 0, stderr.text);
+    const added = stdinValues.filter((row) => row.args[1] === 'add');
+    const stdinFor = (key, target) => added.find((row) => row.args[2] === key && row.args[3] === target).data;
+    const sessions = [
+      stdinFor('SESSION_SECRET', 'production'),
+      stdinFor('SESSION_SECRET', 'preview')
+    ];
+    const echoed = `${stdout.text}\n${stderr.text}`;
+    for (const key of APP_KEYS) {
+      const production = stdinFor(key, 'production');
+      const preview = stdinFor(key, 'preview');
+      assert.notEqual(production, shellValues[key]);
+      assert.notEqual(preview, shellValues[key]);
+      assert.notEqual(production, preview);
+      assert.ok(production.length >= 32);
+      assert.ok(preview.length >= 32);
+      assert.equal(sessions.includes(production), false);
+      assert.equal(sessions.includes(preview), false);
+      assertSecretAbsent(echoed, calls, production);
+      assertSecretAbsent(echoed, calls, preview);
+      assertSecretAbsent(echoed, calls, shellValues[key]);
+    }
+  });
+
+  test('dry-run lists the three keys per environment and never a value', async () => {
+    const shellPortal = 'dry-run-portal-secret-must-not-print-0123456789';
+    let spawned = false;
+    const { stdout, stderr } = captureStreams();
+    const code = await runVercelCustomerCli({
+      argv: ['--slug', 'acme'],
+      env: { ...readyEnv(), PORTAL_TOKEN_SECRET: shellPortal },
+      stdout,
+      stderr,
+      spawnFn() {
+        spawned = true;
+        throw new Error('should not spawn');
+      }
+    });
+    assert.equal(code, 0, stderr.text);
+    assert.equal(spawned, false);
+    for (const key of APP_KEYS) {
+      for (const target of ['production', 'preview']) {
+        assert.match(
+          stdout.text,
+          new RegExp(`vercel env add ${key} ${target} --yes --sensitive`)
+        );
+        assert.match(stdout.text, new RegExp(`Set ${key} on ${target}`));
+      }
+    }
+    assert.match(stdout.text, /not taken from the shell/);
+    assert.doesNotMatch(stdout.text, /\$PORTAL_TOKEN_SECRET/);
+    assert.doesNotMatch(stdout.text, /\$CRON_SECRET/);
+    assert.doesNotMatch(stdout.text, /\$WEBHOOK_SIGNING_SECRET/);
+    assert.equal(stdout.text.includes(shellPortal), false);
+    assert.equal(stderr.text.includes(shellPortal), false);
+    assert.equal(stdout.text.includes(readyEnv().SESSION_SECRET), false);
   });
 });
 

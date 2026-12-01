@@ -44,5 +44,8 @@
   },
   "devDependencies": {
     "concurrently": "^10.0.7"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2"
   }
 }

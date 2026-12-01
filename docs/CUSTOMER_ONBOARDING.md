@@ -202,7 +202,7 @@ There is **no cron**.
 
 ## 6. Set environment variables (separate Production and Preview secrets)
 
-Keep `PROCUREFLOW_SECRET_SLUG` equal to this slug when the shell already holds a token or a generated secret. Production may reuse the Turso URL, token, and `SESSION_SECRET` already exported by `turso:customer --apply`. Preview does not. The script mints a different preview `SESSION_SECRET` (at least 32 characters) and reads the preview database itself when those values are not already in the shell. Secret values are stored with `vercel env add --sensitive`. `PROCUREFLOW_TENANT` is the slug and is plain. The full table is [CUSTOMER-DEPLOY-PLAN.md §3.1](CUSTOMER-DEPLOY-PLAN.md#31-per-environment-secrets).
+Keep `PROCUREFLOW_SECRET_SLUG` equal to this slug when the shell already holds a token or a generated secret. Production may reuse the Turso URL, token, and `SESSION_SECRET` already exported by `turso:customer --apply`. Preview does not. The script mints a different preview `SESSION_SECRET` (at least 32 characters) and reads the preview database itself when those values are not already in the shell. It also mints `PORTAL_TOKEN_SECRET`, `CRON_SECRET`, and `WEBHOOK_SIGNING_SECRET` separately for Production and Preview (32-byte hex, at least 32 characters). Those three are never copied from the shell. Secret values are stored with `vercel env add --sensitive`. `PROCUREFLOW_TENANT` is the slug and is plain. The command does not add a cron and does not set `WEBHOOK_TARGET_URL` or `SOURCING_ENABLED`. The full table is [CUSTOMER-DEPLOY-PLAN.md §3.1](CUSTOMER-DEPLOY-PLAN.md#31-per-environment-secrets).
 
 ```bash
 # See the per-environment checklist + exact commands (no Vercel or Turso network, no mutation)
@@ -224,6 +224,9 @@ npm run vercel:customer -- --slug acme --apply --rotate
 | `TURSO_PREVIEW_DATABASE_URL` | Preview database `procureflow-acme-preview` | | ✓ | ✓ |
 | `TURSO_PREVIEW_AUTH_TOKEN` | Token for that preview database | | ✓ | ✓ |
 | `SESSION_SECRET` | Minted independently per environment (at least 32 characters) | ✓ | ✓ (different value) | ✓ |
+| `PORTAL_TOKEN_SECRET` | Minted independently per environment (32-byte hex, at least 32 characters). Not taken from the shell. | ✓ | ✓ (different value) | ✓ |
+| `CRON_SECRET` | Minted independently per environment (32-byte hex, at least 32 characters). Not taken from the shell. No cron is added. | ✓ | ✓ (different value) | ✓ |
+| `WEBHOOK_SIGNING_SECRET` | Minted independently per environment (32-byte hex, at least 32 characters). Not taken from the shell. `WEBHOOK_TARGET_URL` stays unset. | ✓ | ✓ (different value) | ✓ |
 | `PROCUREFLOW_TENANT` | `acme` | ✓ | ✓ | |
 
 Leave **unset** (the script will not add this):
@@ -236,7 +239,7 @@ Do **not** set `PROCUREMENT_DB_PATH` on Vercel. Local SQLite is not available in
 
 **Env changes do not apply to an already-built deployment** — `--apply` redeploys so they take effect.
 
-Dashboard fallback (if you cannot use the CLI): Settings → Environment Variables → set the Production column and the Preview column from the table above. Mark the secret rows Sensitive. Set `PROCUREFLOW_TENANT` to the slug on both environments and leave it plain. Then Redeploy. Do not paste the production URL, token, or `SESSION_SECRET` onto Preview.
+Dashboard fallback (if you cannot use the CLI): Settings → Environment Variables → set the Production column and the Preview column from the table above. Mark the secret rows Sensitive. Set `PROCUREFLOW_TENANT` to the slug on both environments and leave it plain. Then Redeploy. Do not paste the production URL, token, `SESSION_SECRET`, `PORTAL_TOKEN_SECRET`, `CRON_SECRET`, or `WEBHOOK_SIGNING_SECRET` onto Preview.
 
 ---
 
@@ -411,7 +414,7 @@ npm run provision:customer -- --with-org \
   --password 'choose-a-long-password'
 ```
 
-Smoke `BASE_URL=https://procureflow-beta.vercel.app`. `vercel:customer --apply` writes the §3.1 set: production Turso URL and token on Production, preview URL and token on Preview, a separate `SESSION_SECRET` on each, and `PROCUREFLOW_TENANT=beta` on both. A key that is already there stays until you pass `--rotate`.
+Smoke `BASE_URL=https://procureflow-beta.vercel.app`. `vercel:customer --apply` writes the §3.1 set: production Turso URL and token on Production, preview URL and token on Preview, a separate `SESSION_SECRET`, `PORTAL_TOKEN_SECRET`, `CRON_SECRET`, and `WEBHOOK_SIGNING_SECRET` on each, and `PROCUREFLOW_TENANT=beta` on both. A key that is already there stays until you pass `--rotate`. The portal, cron, and webhook secrets are minted and are not copied from this shell.
 
 Leaving Acme’s URL in place would serve Acme’s data as Beta.
 

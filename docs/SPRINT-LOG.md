@@ -917,3 +917,36 @@ No production database, Vercel env, or Turso database is touched by this change.
 
 #107 was squash-merged on 2026-11-27 as `b476effbca3ee6ddeb1b7222d6732f42cd8900de`. Dependabot squash-merges on 2026-11-29: #108 lucide-react 1.80.0 (`bf3ce9f50a828e080381522d8a02035668dd6fd8`), #112 `@node-saml/node-saml` 5.2.0 (`641f71426b2d2f9cf1ea1ef368353f0000e3f429`), #110 `ai` 7.0.181 (`0d8ebaabdc253c672cd542566f4cfdc1217dabd7`).
 
+## Deploy 1 §3.1: mint portal, cron and webhook secrets
+
+**Date:** 2026-12-01
+
+**Goal:** `vercel:customer` mints `PORTAL_TOKEN_SECRET`, `CRON_SECRET`, and `WEBHOOK_SIGNING_SECRET` per environment, so supplier portal tokens, the sourcing tick, and outbound webhook signing are not left unset after install.
+
+**PR:** opened with this change.
+
+**Status:** open.
+
+### What changed
+
+- `vercel:customer --apply` mints `PORTAL_TOKEN_SECRET`, `CRON_SECRET`, and `WEBHOOK_SIGNING_SECRET` independently for Production and Preview. Each value is 32-byte hex (64 characters), which meets the consumers: portal tokens reject a secret shorter than 32 characters, the cron route compares a bearer token in constant time, and webhook signing uses the value as an HMAC-SHA256 key. Production and Preview values differ, and they differ from `SESSION_SECRET`.
+- The three values are never taken from the shell. They are written with `vercel env add … --yes --sensitive`. Dry-run lists the planned keys and does not print values. Command output goes through `redactSecrets`.
+- Without `--rotate`, `vercel env ls` stays names-only and an existing key is left untouched. `--rotate` is still the only path that passes `--force`. A second apply where every key already exists mints nothing and writes nothing.
+- The #103 shell guard is unchanged. An unlabeled `PORTAL_TOKEN_SECRET`, `CRON_SECRET`, or `WEBHOOK_SIGNING_SECRET` exits before any Turso or Vercel process and does not print the value.
+- Offboard still removes the same keys when they are present. No cron was added to `vercel.json`, and `vercel.json` has no `regions` key. `WEBHOOK_TARGET_URL` and `SOURCING_ENABLED` are still operator-set. No application or runtime behaviour changed.
+- `package.json` overrides `cross-spawn` to 7.1.2. Main's audit job is already red: `@vercel/functions` 3.11.4 pulls `cross-spawn` 7.0.6 through `@vercel/oidc`, which is inside GHSA-ghv9-86vm-4v8m (7.0.0–7.0.6). The override is the patched 7.x release. It does not change request handling.
+
+### Existing deploys
+
+No new required deployment environment variable. No production database, Vercel env, or Turso database is touched by this change. The running app is unchanged. An existing customer project keeps the env it already has until an operator runs `vercel:customer --apply` (missing names only) or `--rotate`.
+
+### Tests
+
+`server/src/vercelCustomer.test.js` checks that an empty shell adds all three keys on both environments with `--sensitive`, that the values differ between environments and from `SESSION_SECRET` and are at least 32 characters, that existing keys are not added without `--rotate`, that `--rotate` passes `--force`, that a second apply where every key exists mints and writes nothing, that values do not appear in stdout, stderr, or argv, and that a shell-set `PORTAL_TOKEN_SECRET`, `CRON_SECRET`, or `WEBHOOK_SIGNING_SECRET` is refused by the guard before spawn. Offboard tests still pass.
+
+`npm test`: 861 passing. Client production build succeeded. `npm audit --omit=dev --audit-level=high` (root and `client`) reported 0 vulnerabilities.
+
+### Also recorded
+
+Docs PR #114 squash-merged 2026-12-01 as `2eb185e22508594cc707d7b05ac1ea8fd49db000`. Dependabot #111 (`@vercel/functions` 3.11.4) squash-merged 2026-12-01 as `b7b00b3630ee790d1fc92ff7e8a7cce1af00ea40`.
+
