@@ -93,7 +93,7 @@ These merged feature PRs are context, not part of the daily program. The log bel
 | — | 2026-12-01 | Docs-only record of #113 as merged | [#114](https://github.com/pesl98/new_p2p_indirect/pull/114) | Record the per-environment secrets sprint as merged | `2eb185e22508594cc707d7b05ac1ea8fd49db000` | merged |
 | — | 2026-12-01 | Dependabot: @vercel/functions 3.11.4 | [#111](https://github.com/pesl98/new_p2p_indirect/pull/111) | Bump @vercel/functions from 3.10.6 to 3.11.4 | `b7b00b3630ee790d1fc92ff7e8a7cce1af00ea40` | merged |
 | — | 2026-12-01 | Deploy 1: mint `PORTAL_TOKEN_SECRET`, `CRON_SECRET`, and `WEBHOOK_SIGNING_SECRET` per environment in `vercel:customer` | [#115](https://github.com/pesl98/new_p2p_indirect/pull/115) | Mint portal, cron, and webhook secrets in vercel:customer | `5344c76ec27af8ad2d2185ead3f663dd5cad4ca1` | merged |
-| — | 2026-12-02 | Re-running onboard against an installed customer is a reported no-op | (opened with this change) | Deploy 1: installed-detection no-op re-run | | done |
+| — | 2026-12-02 | Re-running onboard against an installed customer is a reported no-op | [#117](https://github.com/pesl98/new_p2p_indirect/pull/117) | Deploy 1: installed-detection no-op re-run | | done |
 
 ## Sprint 1 — Full authorization rewrite
 
@@ -962,7 +962,7 @@ Docs PR #114 squash-merged 2026-12-01 as `2eb185e22508594cc707d7b05ac1ea8fd49db0
 
 **Goal:** Re-running `onboard:customer` (and `turso:customer`, `vercel:customer`, `bootstrap-org`, `provision:customer`) against an already-installed customer is a reported no-op.
 
-**PR:** PR_URL_PLACEHOLDER
+**PR:** https://github.com/pesl98/new_p2p_indirect/pull/117 (#117).
 
 **Merge SHA:** (not merged)
 
