@@ -549,7 +549,7 @@ Dry-run is the default. It prints the plan and does not call Turso, Vercel, or t
 
 `--apply` never seeds, never sets `DEMO_PERSONA_SWITCHER`, and never destroys a database. `--seed` is refused.
 
-If Vercel fails after Turso succeeded, the database is left in place and is not seeded. Fix the Vercel error and re-run the same `--apply`. The database is reused. A re-run mints a **new** `SESSION_SECRET` and a **new** database token unless `SESSION_SECRET` is already in your shell. Save the `export` lines from the run that finishes, not from an earlier attempt.
+If Vercel fails after Turso succeeded, the database is left in place and is not seeded. Fix the Vercel error and re-run the same `--apply`. The database, group, and preview database are reused. A re-run prints `already installed:` for each thing that is already there. It does not mint a new database token when this shell already holds one for that database, and it does not replace a Vercel env name that is already set, unless you pass `--rotate`. `SESSION_SECRET` already in the shell is reused. Save the `export` lines from the run that finishes. The command ends with an install summary (`done`, `skipped (already installed)`, or `failed`) and exits 0 when every requested step is already installed. Dry-run shows the same detection and does not write. A database that already has users or org data is not seeded.
 
 `vercel project add` still does not connect GitHub.
 
@@ -754,7 +754,7 @@ export SESSION_SECRET="$(node -e "console.log(require('crypto').randomBytes(32).
 npm run vercel:customer -- --slug acme --apply
 ```
 
-Store the new secret in the password manager. Do not run `turso:customer --apply` for a secret-only rotation: that command also mints a new database token. If `SESSION_SECRET` is already exported, `turso:customer` will keep it.
+Store the new secret in the password manager. `vercel:customer --apply` replaces `SESSION_SECRET` only when you pass `--rotate`. Without `--rotate` an existing Vercel name is left untouched. `turso:customer --apply` reuses `TURSO_AUTH_TOKEN` when this shell already holds one for this database. Pass `--rotate` on that command only when you intend a new database token.
 
 Production and Preview for one customer may share one secret. Two customers must not.
 

@@ -219,8 +219,8 @@ describe('customer shell guard', () => {
     for (const command of COMMANDS) {
       const result = await runCommand(command.run, ['--slug', 'acme'], env);
       assert.equal(result.code, 0, `${command.name}\n${result.stderr.text}`);
-      assert.equal(result.spawned, false, command.name);
-      assertNoSecrets(`${result.stderr.text}`);
+      assert.equal(result.childCalled, false, command.name);
+      assertNoSecrets(`${result.stdout.text}\n${result.stderr.text}`);
     }
   });
 });

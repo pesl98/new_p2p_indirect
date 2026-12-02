@@ -5,9 +5,12 @@
  * `npm run vercel:customer`.
  */
 
-import { runProvisionCli } from './provision.js';
+import { assertCustomerDbConfig, runProvisionCli } from './provision.js';
 import { runBootstrapAdminCli } from './bootstrapAdmin.js';
-import { runBootstrapOrgCli } from './bootstrapOrg.js';
+import { DEFAULT_ORG_DEPARTMENTS, runBootstrapOrgCli } from './bootstrapOrg.js';
+import { currentFiscalYear } from './fiscalYear.js';
+import { alreadyInstalledLine, readCustomerInstall } from './installState.js';
+import { openDatabase } from './db.js';
 
 export const DEFAULT_SMOKE_BASE_URL = 'http://127.0.0.1:5000';
 
@@ -129,11 +132,14 @@ export function parseCustomerProvisionArgs(argv = []) {
 
 export function nextStepsText({
   bootstrapped = false,
+  adminAlreadyInstalled = false,
   orgBootstrapped = false,
   baseUrl = DEFAULT_SMOKE_BASE_URL
 } = {}) {
   const lines = [''];
-  if (!bootstrapped) {
+  if (adminAlreadyInstalled) {
+    lines.push('First admin already exists. Sign in at /login. A second admin was not created.');
+  } else if (!bootstrapped) {
     lines.push(
       'Empty tenant: create the first admin with the CLI (direct database; no HTTP token):',
       `  npm run bootstrap-admin -- --email admin@customer.com --password 'choose-a-long-password'`,
@@ -176,7 +182,9 @@ export async function runCustomerProvisionCli({
   stderr = process.stderr,
   runMigrateFn,
   runBootstrapFn,
-  runOrgFn
+  runOrgFn,
+  openDatabaseFn = openDatabase,
+  returnResult = false
 } = {}) {
   const args = parseCustomerProvisionArgs(argv);
   if (args.help) {
@@ -200,55 +208,133 @@ export async function runCustomerProvisionCli({
     return 1;
   }
 
-  const migrateArgv = [];
-  if (args.requireTurso) migrateArgv.push('--turso');
-  if (args.json) migrateArgv.push('--json');
-
-  const migrate = runMigrateFn || ((opts) => runProvisionCli({ command: 'migrate', ...opts }));
-  const migrateCode = await migrate({
-    argv: migrateArgv,
-    env,
-    stdout,
-    stderr
-  });
-  if (migrateCode !== 0) return migrateCode;
-
-  let orgBootstrapped = false;
-  if (args.withOrg) {
-    const orgArgv = [];
-    if (args.requireTurso) orgArgv.push('--turso');
-    if (args.json) orgArgv.push('--json');
-    const bootstrapOrg = runOrgFn || runBootstrapOrgCli;
-    const orgCode = await bootstrapOrg({
-      argv: orgArgv,
-      env,
-      stdout,
-      stderr,
-      skipMigrate: true
+  const finish = (code, steps) => (
+    returnResult ? { code, steps } : code
+  );
+  const fiscalYear = currentFiscalYear(env);
+  let state;
+  try {
+    const dbConfig = assertCustomerDbConfig(env, { requireTurso: args.requireTurso });
+    const peek = await openDatabaseFn(dbConfig, { migrate: false });
+    state = await readCustomerInstall(peek, {
+      departments: DEFAULT_ORG_DEPARTMENTS,
+      fiscalYear
     });
-    if (orgCode !== 0) return orgCode;
-    orgBootstrapped = true;
+  } catch (error) {
+    write(stderr, `${error?.message || error}\n`);
+    return finish(1, []);
   }
 
-  let bootstrapped = false;
-  if (args.email && args.password) {
-    const bootstrapArgv = ['--email', args.email, '--password', args.password];
-    if (args.name) bootstrapArgv.push('--name', args.name);
-    if (args.title) bootstrapArgv.push('--title', args.title);
-    const bootstrap = runBootstrapFn || runBootstrapAdminCli;
-    const bootCode = await bootstrap({
-      argv: bootstrapArgv,
+  const steps = [];
+  let schemaInstalled = state.schemaInstalled;
+  if (schemaInstalled) {
+    if (!args.json) write(stdout, `${alreadyInstalledLine('schema')}\n`);
+    steps.push({ step: 'schema', status: 'skipped (already installed)' });
+  } else {
+    const migrateArgv = [];
+    if (args.requireTurso) migrateArgv.push('--turso');
+    if (args.json) migrateArgv.push('--json');
+    const migrate = runMigrateFn || ((opts) => runProvisionCli({
+      command: 'migrate',
+      openDatabaseFn,
+      ...opts
+    }));
+    const migrateCode = await migrate({
+      argv: migrateArgv,
       env,
       stdout,
       stderr
     });
-    if (bootCode !== 0) return bootCode;
-    bootstrapped = true;
+    if (migrateCode !== 0) {
+      steps.push({ step: 'schema', status: 'failed' });
+      return finish(migrateCode, steps);
+    }
+    schemaInstalled = true;
+    steps.push({ step: 'schema', status: 'done' });
+    try {
+      const dbConfig = assertCustomerDbConfig(env, { requireTurso: args.requireTurso });
+      const refreshed = await openDatabaseFn(dbConfig, { migrate: false });
+      state = await readCustomerInstall(refreshed, {
+        departments: DEFAULT_ORG_DEPARTMENTS,
+        fiscalYear
+      });
+    } catch (error) {
+      write(stderr, `${error?.message || error}\n`);
+      return finish(1, steps);
+    }
+  }
+
+  let orgBootstrapped = false;
+  if (args.withOrg) {
+    if (state.orgInstalled) {
+      if (!args.json) write(stdout, `${alreadyInstalledLine('org skeleton')}\n`);
+      steps.push({ step: 'bootstrap-org', status: 'skipped (already installed)' });
+      orgBootstrapped = true;
+    } else {
+      const orgArgv = [];
+      if (args.requireTurso) orgArgv.push('--turso');
+      if (args.json) orgArgv.push('--json');
+      const bootstrapOrg = runOrgFn || ((opts) => runBootstrapOrgCli({
+        ...opts,
+        openDatabaseFn
+      }));
+      const orgCode = await bootstrapOrg({
+        argv: orgArgv,
+        env,
+        stdout,
+        stderr,
+        skipMigrate: true
+      });
+      if (orgCode !== 0) {
+        steps.push({ step: 'bootstrap-org', status: 'failed' });
+        return finish(orgCode, steps);
+      }
+      orgBootstrapped = true;
+      steps.push({ step: 'bootstrap-org', status: 'done' });
+    }
+  } else {
+    steps.push({ step: 'bootstrap-org', status: 'skipped (not requested)' });
+  }
+
+  let bootstrapped = false;
+  if (args.email && args.password) {
+    if (state.adminInstalled) {
+      if (!args.json) write(stdout, `${alreadyInstalledLine('admin user')}\n`);
+      steps.push({ step: 'bootstrap-admin', status: 'skipped (already installed)' });
+      bootstrapped = true;
+    } else {
+      const bootstrapArgv = ['--email', args.email, '--password', args.password];
+      if (args.name) bootstrapArgv.push('--name', args.name);
+      if (args.title) bootstrapArgv.push('--title', args.title);
+      const bootstrap = runBootstrapFn || ((opts) => runBootstrapAdminCli({
+        ...opts,
+        openDatabaseFn
+      }));
+      const bootCode = await bootstrap({
+        argv: bootstrapArgv,
+        env,
+        stdout,
+        stderr
+      });
+      if (bootCode !== 0) {
+        steps.push({ step: 'bootstrap-admin', status: 'failed' });
+        return finish(bootCode, steps);
+      }
+      bootstrapped = true;
+      steps.push({ step: 'bootstrap-admin', status: 'done' });
+    }
+  } else {
+    steps.push({ step: 'bootstrap-admin', status: 'skipped (not requested)' });
   }
 
   const baseUrl = args.baseUrl || String(env.BASE_URL || '').trim() || DEFAULT_SMOKE_BASE_URL;
   if (!args.json) {
-    write(stdout, nextStepsText({ bootstrapped, orgBootstrapped, baseUrl }));
+    write(stdout, nextStepsText({
+      bootstrapped,
+      adminAlreadyInstalled: Boolean(args.email && state.adminInstalled),
+      orgBootstrapped,
+      baseUrl
+    }));
   }
-  return 0;
+  return finish(0, steps);
 }

@@ -44,6 +44,7 @@ import {
   urlNamesDatabase
 } from './customerShellGuard.js';
 import { sameDatabaseHost } from './dbConfig.js';
+import { alreadyInstalledLine } from './installState.js';
 import { redactTursoUrl } from './provision.js';
 import { PORTAL_SECRET_MIN_LENGTH } from './sourcingPortalTokens.js';
 
@@ -208,7 +209,7 @@ export function readyWaitNote() {
   return `--apply polls ${DEPLOYMENT_INSPECT_DISPLAY} until readyState is READY`
     + ` (keeps waiting only while ${PENDING_DEPLOYMENT_STATES.join(', ')}).`
     + ` Default timeout ${DEFAULT_VERCEL_READY_TIMEOUT_MS} ms (VERCEL_READY_TIMEOUT_MS).`
-    + ' It returns after Ready, so smoke can follow. Dry-run does not call Vercel.';
+    + ' It returns after Ready, so smoke can follow. Dry-run reads env names only and does not write.';
 }
 
 export const VERCEL_CUSTOMER_HELP = `ProcureFlow Vercel customer env (Production + Preview)
@@ -227,12 +228,17 @@ Usage:
                         when that command did not use the default name. Does
                         not change the Vercel project.
   --dry-run             Print the operator checklist + exact commands (default).
-                        Exit 0. Never calls Vercel. No network required.
+                        Exit 0. Reads \`vercel env ls\` (names only) when the
+                        CLI is available and does not add, link, deploy, or
+                        mint. A missing CLI still prints the plan.
   --apply               Ensure the Vercel project exists and this directory is
                         linked, then set per-environment env on Production and
                         Preview when each name is not already there, redeploy,
-                        and wait until that Production deployment is Ready
-                        (vercel inspect <url-or-id> --json). Requires the Vercel
+                        and wait until that Production deployment is Ready.
+                        When the project is already linked and every name is
+                        already set, prints "already installed:" and does not
+                        mint, write, or redeploy unless --rotate.
+                        Ready is \`vercel inspect <url-or-id> --json\`. Requires the Vercel
                         CLI and vercel login. Reads the preview database with
                         the Turso CLI when this shell does not already hold
                         that database's URL and token. Uses the CLI's current
@@ -1288,17 +1294,43 @@ export function buildApplyPlan({
   };
 }
 
+export function formatVercelDetectionLines(detection) {
+  if (!detection || detection.available === false) {
+    return [
+      'Detection (read-only): not read (Vercel CLI unavailable). --apply will check again. No write was performed.'
+    ];
+  }
+  const lines = ['Detection (read-only, no writes):'];
+  if (detection.linked) {
+    lines.push(`  ${alreadyInstalledLine(`Vercel project ${detection.projectName}`)}`);
+  } else {
+    lines.push(`  Vercel project ${detection.projectName}: not linked`);
+  }
+  const names = detection.namesByTarget || {};
+  for (const binding of CUSTOMER_ENV_BINDINGS) {
+    const present = names[binding.target] instanceof Set
+      ? names[binding.target].has(binding.key)
+      : false;
+    lines.push(present
+      ? `  ${alreadyInstalledLine(`${binding.key} on ${binding.target}`)}`
+      : `  ${binding.key} on ${binding.target}: not installed`);
+  }
+  return lines;
+}
+
 export function formatDryRunReport({
   slug,
   projectName,
   dbName = null,
   env = process.env,
-  rotate = false
+  rotate = false,
+  detection = null
 } = {}) {
   const plan = buildApplyPlan({ slug, projectName, dbName, rotate });
   const lines = [
     'ProcureFlow Vercel customer env (dry-run — no Vercel mutation)',
     '',
+    ...(detection ? [...formatVercelDetectionLines(detection), ''] : []),
     `Customer slug:  ${slug}`,
     `Project name:   ${projectName}`,
     `Production DB:  ${plan.dbName}`,
@@ -1365,14 +1397,17 @@ export function formatApplyReport({
   } else {
     envLine = 'Production and Preview env set where missing; already-present keys were left untouched. Pass --rotate to replace.';
   }
+  const skippedRedeploy = redeployed === 'skipped (already installed)';
   const lines = [
     'ProcureFlow Vercel customer env applied',
     '',
     `Customer slug:  ${slug}`,
     `Project name:   ${projectName}`,
     envLine,
-    `Redeploy:       ${redeployed || 'triggered'}`,
-    'Production:     Ready',
+    skippedRedeploy
+      ? 'Redeploy:       skipped (already installed)'
+      : `Redeploy:       ${redeployed || 'triggered'}`,
+    skippedRedeploy ? 'Production:     not redeployed' : 'Production:     Ready',
     'DEMO_PERSONA_SWITCHER left unset',
     VERCEL_GITHUB_LIMIT,
     '',
@@ -1623,6 +1658,49 @@ export async function ensureVercelProjectLink({
   return { ok: true, code: 0, skipped: false, linked: true };
 }
 
+export async function probeVercelCustomerState({
+  spawnFn = spawn,
+  cwd = process.cwd(),
+  env = process.env,
+  projectName,
+  existsSync = fs.existsSync,
+  readFileSync = fs.readFileSync
+} = {}) {
+  const vercelBin = resolveVercelBin(env);
+  const run = async (args) => {
+    try {
+      return await runProcess(vercelBin, args, { spawnFn, cwd, env });
+    } catch (error) {
+      return {
+        code: 1,
+        stdout: '',
+        stderr: error?.message || String(error),
+        thrown: true
+      };
+    }
+  };
+  const whoami = await run(whoamiArgv());
+  if (whoami.thrown || whoami.code !== 0) {
+    return { available: false, projectName };
+  }
+  const linked = readLinkedProject(cwd, { existsSync, readFileSync });
+  const namesByTarget = {};
+  for (const target of VERCEL_ENV_TARGETS) {
+    const listed = await run(envLsArgv(target));
+    if (listed.thrown || listed.code !== 0) {
+      return { available: false, projectName };
+    }
+    namesByTarget[target] = parseEnvLsNames(listed.stdout);
+  }
+  const linkedName = linked.linked ? linked.projectName : '';
+  return {
+    available: true,
+    projectName,
+    linked: Boolean(linked.linked) && projectNamesMatch(linkedName, projectName),
+    namesByTarget
+  };
+}
+
 export async function runVercelCustomerCli({
   argv = [],
   env = process.env,
@@ -1635,8 +1713,14 @@ export async function runVercelCustomerCli({
   sleep,
   now,
   pollIntervalMs = DEFAULT_VERCEL_READY_POLL_MS,
-  randomBytesFn = randomBytes
+  randomBytesFn = randomBytes,
+  returnResult = false
 } = {}) {
+  const finish = (code, extras = {}) => (
+    returnResult
+      ? { code, step: extras.step || (code === 0 ? 'done' : 'failed') }
+      : code
+  );
   const args = parseVercelCustomerArgs(argv);
   if (args.help) {
     write(stdout, VERCEL_CUSTOMER_HELP);
@@ -1718,14 +1802,23 @@ export async function runVercelCustomerCli({
   }
 
   if (!args.apply) {
+    const detection = await probeVercelCustomerState({
+      spawnFn,
+      cwd,
+      env,
+      projectName,
+      existsSync,
+      readFileSync
+    });
     write(stdout, formatDryRunReport({
       slug,
       projectName,
       dbName,
       env,
-      rotate: args.rotate
+      rotate: args.rotate,
+      detection
     }));
-    return 0;
+    return finish(0, { step: 'dry-run' });
   }
 
   const vercelBin = resolveVercelBin(env);
@@ -1995,6 +2088,24 @@ export async function runVercelCustomerCli({
     wroteEnv = true;
   }
 
+  if (!wroteEnv && !args.rotate) {
+    if (ensured.skipped) {
+      write(stdout, `${alreadyInstalledLine(`Vercel project ${projectName}`)}\n`);
+    }
+    for (const label of skippedKeys) {
+      write(stdout, `${alreadyInstalledLine(label)}\n`);
+    }
+    write(stdout, formatApplyReport({
+      slug,
+      projectName,
+      baseUrl: suggestedBaseUrl(projectName),
+      redeployed: 'skipped (already installed)',
+      skippedKeys,
+      wroteEnv: false
+    }));
+    return finish(0, { step: 'skipped' });
+  }
+
   write(stdout, 'Triggering production redeploy so env takes effect…\n');
   const listed = await runVercelCommand(listProductionArgv(), runOpts);
   printCommandOutput(stdout, listed.stdout, env, secretValues);
@@ -2079,5 +2190,5 @@ export async function runVercelCustomerCli({
     skippedKeys,
     wroteEnv
   }));
-  return 0;
+  return finish(0, { step: 'done' });
 }

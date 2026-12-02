@@ -479,21 +479,26 @@ describe('turso:customer CLI (no live Turso)', () => {
     assert.match(stderr.text, /never passes --tursodb/);
   });
 
-  test('dry-run prints planned commands and placeholders without spawning', async () => {
-    let spawned = false;
+  test('dry-run prints planned commands and placeholders without write commands', async () => {
+    const calls = [];
     const { stdout, stderr } = captureStreams();
     const code = await runTursoCustomerCli({
       argv: ['--slug', 'acme'],
       env: {},
       stdout,
       stderr,
-      spawnFn() {
-        spawned = true;
-        return fakeChild();
+      spawnFn(_command, args) {
+        calls.push([...args]);
+        if (args[0] === 'auth') return fakeChild({ stdout: 'operator\n' });
+        if (args[0] === 'group' && args[1] === 'list') return fakeChild({ stdout: 'NAME LOCATIONS\n' });
+        if (args[0] === 'db' && args[1] === 'show') {
+          return fakeChild({ exitCode: 1, stderr: 'error: database not found\n' });
+        }
+        return fakeChild({ exitCode: 1, stderr: 'unexpected\n' });
       }
     });
     assert.equal(code, 0, stderr.text);
-    assert.equal(spawned, false);
+    assert.equal(calls.some((args) => args.includes('create') || args.includes('tokens')), false);
     assert.match(stdout.text, /dry-run — no Turso mutation/);
     assert.match(stdout.text, /Customer slug:  acme/);
     assert.match(stdout.text, /Database name:  procureflow-acme/);

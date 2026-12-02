@@ -19,8 +19,10 @@ import { reusedSessionSecretError } from './auth.js';
 import {
   customerShellGuardError,
   previewDatabaseName,
-  SECRET_SLUG_ENV
+  SECRET_SLUG_ENV,
+  urlNamesDatabase
 } from './customerShellGuard.js';
+import { alreadyInstalledLine } from './installState.js';
 import {
   defaultProjectName,
   normalizeSlug,
@@ -70,19 +72,23 @@ Usage:
                         would exceed it, --apply exits non-zero and does not
                         create the databases in the default group.
   --dry-run             Print the planned turso commands + export placeholders
-                        (default). Exit 0. Never calls Turso. No network required.
-                        Does not invent or print fake secrets.
+                        (default). Exit 0. Reads \`turso group list\` and
+                        \`turso db show\` when the CLI is available and does
+                        not create, mint, or write. A missing CLI still prints
+                        the plan. Does not invent or print fake secrets.
   --apply               Read \`turso group list\`, create or reuse group
                         procureflow-<slug>, create or reuse the production and
                         preview databases in that group, mint a production
-                        database token, generate SESSION_SECRET unless already
+                        database token unless this shell already holds one for
+                        that database, generate SESSION_SECRET unless already
                         set in this shell, and print shell-ready production
-                        exports. Preview env names are printed. Preview env
-                        values are not written to Vercel.
-                        A SESSION_SECRET already set must be at least 32
-                        characters or this command refuses it (the value is
-                        not printed). Generate: openssl rand -hex 32
-                        Requires Turso CLI and turso auth login.
+                        exports. A second run that finds the group and both
+                        databases prints "already installed:" and does not
+                        mint a new token unless --rotate. Preview env names
+                        are printed. Preview env values are not written to Vercel.
+  --rotate              Mint a new production database token even when this
+                        shell already holds one. Without it, an existing shell
+                        token is reused and \`turso db tokens create\` is not run.
   --json                Machine-readable summary. Tokens are redacted to the
                         last 4 characters in JSON. On --apply, full export
                         lines are still printed on human stdout.
@@ -95,6 +101,9 @@ created in the org default group.
 Token is turso db tokens create (production database token), not an org JWT.
 Preview URL name ${PREVIEW_DATABASE_URL_NAME} is reported for a later step.
 This command does not mint a preview token and does not write preview env.
+A SESSION_SECRET already set must be at least 32 characters or this command
+refuses it (the value is not printed). Generate: openssl rand -hex 32
+Requires the Turso CLI and turso auth login for --apply.
 
 Shell guard (before any Turso process): a TURSO_DATABASE_URL already in
 this shell must name procureflow-<slug> (or --db). TURSO_PREVIEW_DATABASE_URL,
@@ -221,6 +230,10 @@ export function parseTursoCustomerArgs(argv = []) {
       flags.add('apply');
       continue;
     }
+    if (arg === '--rotate') {
+      flags.add('rotate');
+      continue;
+    }
     if (arg === '--seed') {
       flags.add('seed');
       continue;
@@ -258,6 +271,7 @@ export function parseTursoCustomerArgs(argv = []) {
     seed: flags.has('seed'),
     json: flags.has('json'),
     tursodb: flags.has('tursodb'),
+    rotate: flags.has('rotate'),
     slug: values.slug != null ? String(values.slug).trim() : null,
     db: values.db != null ? String(values.db).trim() : null,
     location: values.location != null ? String(values.location).trim() : null,
@@ -563,13 +577,36 @@ function previewEnvLines() {
   ];
 }
 
+export function formatTursoDetectionLines(detection) {
+  if (!detection || detection.available === false) {
+    return [
+      'Detection (read-only): not read (Turso CLI unavailable). --apply will check again. No write was performed.'
+    ];
+  }
+  const lines = ['Detection (read-only, no writes):'];
+  lines.push(detection.groupExists
+    ? `  ${alreadyInstalledLine(`Turso group ${detection.groupName}`)}`
+    : `  Turso group ${detection.groupName}: not installed`);
+  lines.push(detection.databaseExists
+    ? `  ${alreadyInstalledLine(`database ${detection.dbName}`)}`
+    : `  database ${detection.dbName}: not installed`);
+  lines.push(detection.previewExists
+    ? `  ${alreadyInstalledLine(`preview database ${detection.previewDbName}`)}`
+    : `  preview database ${detection.previewDbName}: not installed`);
+  if (detection.tokenReused) {
+    lines.push(`  ${alreadyInstalledLine('database token (not re-minted)')}`);
+  }
+  return lines;
+}
+
 export function formatDryRunReport({
   slug,
   dbName,
   projectName,
   env = process.env,
   location = null,
-  maxGroups = null
+  maxGroups = null,
+  detection = null
 } = {}) {
   const groupName = customerGroupName(slug);
   const previewName = previewDatabaseName(dbName);
@@ -578,6 +615,7 @@ export function formatDryRunReport({
   const lines = [
     'ProcureFlow Turso customer database (dry-run — no Turso mutation)',
     '',
+    ...(detection ? [...formatTursoDetectionLines(detection), ''] : []),
     `Customer slug:  ${slug}`,
     `Group:          ${groupName}`,
     `Database name:  ${dbName}`,
@@ -804,6 +842,62 @@ export function tursoCustomerExports(result) {
   return null;
 }
 
+export async function probeTursoCustomerState({
+  spawnFn = spawn,
+  cwd = process.cwd(),
+  env = process.env,
+  dbName,
+  groupName,
+  previewDbName
+} = {}) {
+  const tursoBin = resolveTursoBin(env);
+  const run = async (args) => {
+    const blocked = forbiddenTursoArgv(args);
+    if (blocked) return { code: 1, stdout: '', stderr: blocked, thrown: true };
+    try {
+      return await runTursoCommand(args, { spawnFn, cwd, env, tursoBin });
+    } catch (error) {
+      return {
+        code: 1,
+        stdout: '',
+        stderr: error?.message || String(error),
+        thrown: true
+      };
+    }
+  };
+  const whoami = await run(['auth', 'whoami']);
+  if (whoami.thrown || whoami.code !== 0) {
+    return { available: false, groupName, dbName, previewDbName };
+  }
+  const listed = await run(['group', 'list']);
+  if (listed.code !== 0) {
+    return { available: false, groupName, dbName, previewDbName };
+  }
+  const groups = parseTursoGroupList(`${listed.stdout || ''}\n${listed.stderr || ''}`);
+  const groupExists = groups.some((group) => group.name === groupName);
+  const production = await run(['db', 'show', dbName]);
+  const preview = await run(['db', 'show', previewDbName]);
+  const productionStatus = classifyDbShow(production);
+  const previewStatus = classifyDbShow(preview);
+  if (productionStatus === 'error' || previewStatus === 'error') {
+    return { available: false, groupName, dbName, previewDbName };
+  }
+  const shellUrl = asTrimmed(env.TURSO_DATABASE_URL);
+  const shellToken = asTrimmed(env.TURSO_AUTH_TOKEN);
+  return {
+    available: true,
+    groupName,
+    dbName,
+    previewDbName,
+    groupExists,
+    databaseExists: productionStatus === 'exists',
+    previewExists: previewStatus === 'exists',
+    tokenReused: productionStatus === 'exists'
+      && urlNamesDatabase(shellUrl, dbName)
+      && Boolean(shellToken)
+  };
+}
+
 export async function runTursoCustomerCli({
   argv = [],
   env = process.env,
@@ -816,7 +910,11 @@ export async function runTursoCustomerCli({
 } = {}) {
   const finish = (code, extras = {}) => (
     returnResult
-      ? { code, exports: extras.exports || null }
+      ? {
+        code,
+        exports: extras.exports || null,
+        step: extras.step || (code === 0 ? 'done' : 'failed')
+      }
       : code
   );
 
@@ -906,13 +1004,22 @@ export async function runTursoCustomerCli({
   }
 
   if (!args.apply) {
+    const detection = await probeTursoCustomerState({
+      spawnFn,
+      cwd,
+      env,
+      dbName,
+      groupName,
+      previewDbName
+    });
     write(stdout, formatDryRunReport({
       slug,
       dbName,
       projectName,
       env,
       location,
-      maxGroups: maxResolved.value
+      maxGroups: maxResolved.value,
+      detection
     }));
     if (args.json) {
       write(stdout, `${JSON.stringify(buildJsonSummary({
@@ -1110,36 +1217,66 @@ export async function runTursoCustomerCli({
   const defaultGroupDatabases = [dbName, previewDbName].filter((name, index) => (
     index === 0 ? productionOutcome.defaultGroup : previewOutcome.defaultGroup
   ));
+  const installedGroup = groupExists && !groupCreated;
+  const installedDb = !productionOutcome.created;
+  const installedPreview = !previewOutcome.created;
+  if (installedGroup) {
+    write(stdout, `${alreadyInstalledLine(`Turso group ${groupName}`)}\n`);
+  }
+  if (installedDb) {
+    write(stdout, `${alreadyInstalledLine(`database ${dbName}`)}\n`);
+  }
+  if (installedPreview) {
+    write(stdout, `${alreadyInstalledLine(`preview database ${previewDbName}`)}\n`);
+  }
 
-  const urlResult = await runChecked(['db', 'show', dbName, '--url']);
-  if (urlResult.code !== 0) {
-    write(stderr, `Failed to read URL for ${dbName} (turso db show --url).\n`);
-    printCommandOutput(stderr, urlResult.stderr || urlResult.stdout, env);
-    return finish(1);
-  }
-  const url = parseTursoUrl(urlResult.stdout);
-  if (!url) {
-    write(stderr, `turso db show ${dbName} --url did not return a libsql/https URL.\n`);
-    printCommandOutput(stderr, urlResult.stdout, env);
-    return finish(1);
-  }
+  const shellUrl = asTrimmed(env.TURSO_DATABASE_URL);
+  const shellToken = asTrimmed(env.TURSO_AUTH_TOKEN);
+  const reuseToken = installedDb
+    && !args.rotate
+    && urlNamesDatabase(shellUrl, dbName)
+    && Boolean(shellToken);
 
-  const tokenResult = await runChecked(['db', 'tokens', 'create', dbName]);
-  if (tokenResult.code !== 0) {
-    write(
-      stderr,
-      `Failed to mint a database token for ${dbName} (turso db tokens create).\n`
-        + 'Need a database token, not an org JWT (do not use turso auth token).\n'
-    );
-    printCommandOutput(stderr, tokenResult.stderr || tokenResult.stdout, env);
-    return finish(1);
+  let url;
+  let token;
+  if (reuseToken) {
+    url = shellUrl;
+    token = shellToken;
+    write(stdout, `${alreadyInstalledLine('database token (not re-minted)')}\n`);
+  } else {
+    const urlResult = await runChecked(['db', 'show', dbName, '--url']);
+    if (urlResult.code !== 0) {
+      write(stderr, `Failed to read URL for ${dbName} (turso db show --url).\n`);
+      printCommandOutput(stderr, urlResult.stderr || urlResult.stdout, env);
+      return finish(1);
+    }
+    url = parseTursoUrl(urlResult.stdout);
+    if (!url) {
+      write(stderr, `turso db show ${dbName} --url did not return a libsql/https URL.\n`);
+      printCommandOutput(stderr, urlResult.stdout, env);
+      return finish(1);
+    }
+
+    const tokenResult = await runChecked(['db', 'tokens', 'create', dbName]);
+    if (tokenResult.code !== 0) {
+      write(
+        stderr,
+        `Failed to mint a database token for ${dbName} (turso db tokens create).\n`
+          + 'Need a database token, not an org JWT (do not use turso auth token).\n'
+      );
+      printCommandOutput(stderr, tokenResult.stderr || tokenResult.stdout, env);
+      return finish(1);
+    }
+    token = parseTursoToken(tokenResult.stdout);
+    if (!token) {
+      write(stderr, `turso db tokens create ${dbName} did not return a token.\n`);
+      printCommandOutput(stderr, tokenResult.stdout, env);
+      return finish(1);
+    }
   }
-  const token = parseTursoToken(tokenResult.stdout);
-  if (!token) {
-    write(stderr, `turso db tokens create ${dbName} did not return a token.\n`);
-    printCommandOutput(stderr, tokenResult.stdout, env);
-    return finish(1);
-  }
+  const tursoStep = (!groupCreated && installedDb && installedPreview && reuseToken)
+    ? 'skipped'
+    : 'done';
 
   const session = resolveSessionSecret(env, { randomBytesFn });
   if (session.source === 'reuse-from-env') {
@@ -1191,6 +1328,7 @@ export async function runTursoCustomerCli({
   }
 
   return finish(0, {
+    step: tursoStep,
     exports: {
       TURSO_DATABASE_URL: url,
       TURSO_AUTH_TOKEN: token,
