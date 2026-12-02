@@ -128,6 +128,34 @@ describe('empty-customer provision CLI', () => {
     assert.equal(users[0].role, 'admin');
   });
 
+  test('a second provision with the same admin is a no-op and exits 0', async () => {
+    const sqlitePath = tempSqlitePath('again.db');
+    const env = sqliteEnv(sqlitePath);
+    const first = await runCustomerProvisionCli({
+      argv: ['--with-org', '--email', 'a@acme.test', '--password', 'choose-a-long-password'],
+      env,
+      stdout: captureStreams().stdout,
+      stderr: captureStreams().stderr
+    });
+    assert.equal(first, 0);
+    const { stdout, stderr } = captureStreams();
+    const second = await runCustomerProvisionCli({
+      argv: ['--with-org', '--email', 'b@acme.test', '--password', 'choose-a-long-password'],
+      env,
+      stdout,
+      stderr,
+      returnResult: true
+    });
+    assert.equal(second.code, 0, stderr.text);
+    assert.match(stdout.text, /already installed: schema/);
+    assert.match(stdout.text, /already installed: org skeleton/);
+    assert.match(stdout.text, /already installed: admin user/);
+    assert.equal(second.steps.every((step) => step.status === 'skipped (already installed)'), true);
+    const db = await openDatabase({ useTurso: false, sqlitePath, onVercel: false }, { migrate: false });
+    const users = await db.prepare('SELECT email FROM users').all();
+    assert.deepEqual(users.map((row) => row.email), ['a@acme.test']);
+  });
+
   test('second bootstrap on the same DB exits 2', async () => {
     const sqlitePath = tempSqlitePath('once.db');
     const env = sqliteEnv(sqlitePath);

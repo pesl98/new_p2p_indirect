@@ -256,6 +256,39 @@ describe('db:migrate / db:status against isolated SQLite files', () => {
     assert.equal(health.emptyCustomer, false);
   });
 
+  test('--seed on a database that already has users does not run the seed', async () => {
+    const sqlitePath = tempSqlitePath('occupied.db');
+    const env = sqliteEnv(sqlitePath);
+    const migrated = await runProvisionCli({
+      command: 'migrate',
+      argv: [],
+      env,
+      stdout: captureStreams().stdout,
+      stderr: captureStreams().stderr
+    });
+    assert.equal(migrated, 0);
+    const db = await openDatabase({ useTurso: false, sqlitePath, onVercel: false }, { migrate: false });
+    await db.prepare(
+      `INSERT INTO users (name, email, role, title, approval_limit) VALUES (?, ?, ?, ?, ?)`
+    ).run('Ada', 'ada@acme.test', 'admin', 'Admin', 0);
+    let seeded = false;
+    const { stderr } = captureStreams();
+    const code = await runProvisionCli({
+      command: 'migrate',
+      argv: ['--seed'],
+      env,
+      stdout: captureStreams().stdout,
+      stderr,
+      async runSeedFn() { seeded = true; }
+    });
+    assert.equal(code, 1);
+    assert.equal(seeded, false);
+    assert.match(stderr.text, /already installed: database already has users or org data/);
+    const after = await openDatabase({ useTurso: false, sqlitePath, onVercel: false }, { migrate: false });
+    const users = await after.prepare('SELECT COUNT(*) AS n FROM users').get();
+    assert.equal(Number(users.n), 1);
+  });
+
   test('status --seed is refused', async () => {
     const { stderr } = captureStreams();
     const code = await runProvisionCli({

@@ -2,10 +2,13 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { openDatabase } from './db.js';
 import { WILL_MINT_PLACEHOLDER } from './tursoCustomer.js';
-import { runVercelCustomerCli } from './vercelCustomer.js';
+import { CUSTOMER_ENV_BINDINGS, runVercelCustomerCli } from './vercelCustomer.js';
+import { runCustomerProvisionCli } from './provisionCustomer.js';
 import {
   ONBOARD_CUSTOMER_HELP,
   buildOnboardJsonSummary,
@@ -335,8 +338,13 @@ describe('onboard:customer CLI (no live network)', () => {
     const code = await runOnboardCustomerCli({
       argv: ['--slug', 'acme'],
       env: {},
+      cwd: '/tmp/unlinked-acme',
       stdout,
       stderr,
+      existsSync: () => false,
+      spawnFn() {
+        throw new Error('turso-cli-missing');
+      },
       async runTursoFn() { called = true; return 0; },
       async runVercelFn() { called = true; return 0; },
       async runProvisionFn() { called = true; return 0; },
@@ -366,7 +374,7 @@ describe('onboard:customer CLI (no live network)', () => {
     assert.match(stdout.text, /skip \(pass --smoke/);
     assert.match(stdout.text, /waits for Production Ready/);
     assert.match(stdout.text, /vercel inspect <new-deployment-url-or-id> --json/);
-    assert.match(stdout.text, /Dry-run does not call Vercel/);
+    assert.match(stdout.text, /Dry-run reads env names only and does not write/);
     assert.match(stdout.text, /will mint on --apply/);
     assert.doesNotMatch(stdout.text, /eyJhbGci/);
     assert.doesNotMatch(stdout.text, /libsql:\/\/procureflow-acme-org/);
@@ -377,8 +385,13 @@ describe('onboard:customer CLI (no live network)', () => {
     const code = await runOnboardCustomerCli({
       argv: ['--slug', 'acme', '--json'],
       env: {},
+      cwd: '/tmp/unlinked-acme',
       stdout,
       stderr,
+      existsSync: () => false,
+      spawnFn() {
+        throw new Error('cli-missing');
+      },
       async runTursoFn() { throw new Error('should not call turso'); }
     });
     assert.equal(code, 0, stderr.text);
@@ -814,6 +827,250 @@ describe('onboard:customer CLI (no live network)', () => {
     assert.equal(code, 1);
     assert.equal(called, false);
     assert.match(stderr.text, /both --email and --password/);
+  });
+});
+
+function isWriteSpawn(args) {
+  if ((args[0] === 'group' || args[0] === 'db') && args[1] === 'create') return true;
+  if (args[0] === 'db' && args[1] === 'tokens') return true;
+  if (args.includes('destroy') || args.includes('invalidate') || args.includes('--tursodb')) return true;
+  if (args[0] === 'project' && args[1] === 'add') return true;
+  if (args[0] === 'link') return true;
+  if (args[0] === 'env' && args[1] === 'add') return true;
+  if (args[0] === 'redeploy' || args[0] === 'deploy') return true;
+  return false;
+}
+
+function installedShellEnv() {
+  return {
+    PROCUREFLOW_SECRET_SLUG: 'acme',
+    TURSO_DATABASE_URL: 'libsql://procureflow-acme-org.turso.io',
+    TURSO_AUTH_TOKEN: 'prod-token-do-not-print-aaaa',
+    TURSO_PREVIEW_DATABASE_URL: 'libsql://procureflow-acme-preview-org.turso.io',
+    TURSO_PREVIEW_AUTH_TOKEN: 'preview-token-do-not-print-bbbb',
+    SESSION_SECRET: 's'.repeat(64)
+  };
+}
+
+function envLsPayload(target, omit) {
+  return JSON.stringify(
+    CUSTOMER_ENV_BINDINGS
+      .filter((binding) => binding.target === target)
+      .filter((binding) => !(omit && omit.key === binding.key && omit.target === target))
+      .map((binding) => ({ key: binding.key }))
+  );
+}
+
+function secondRunSpawn({ calls, previewExists, omitEnv }) {
+  return (command, args) => {
+    calls.push({ command, args: [...args] });
+    if (args.includes('create') || args[1] === 'tokens' || args[1] === 'add' || args[0] === 'redeploy' || args[0] === 'deploy' || args[0] === 'link') {
+      // recorded above; handlers below still answer the ones this scenario allows
+    }
+    if (command === 'turso' || args[0] === 'auth') {
+      if (args[0] === 'auth' && args[1] === 'whoami') return fakeChild({ stdout: 'operator\n' });
+      if (args[0] === 'group' && args[1] === 'list') {
+        return fakeChild({ stdout: 'NAME LOCATIONS\nprocureflow-acme ams\n' });
+      }
+      if (args[0] === 'db' && args[1] === 'show') {
+        const name = args[2];
+        if (!previewExists && String(name).endsWith('-preview')) {
+          return fakeChild({ exitCode: 1, stderr: 'error: database not found\n' });
+        }
+        return fakeChild({ stdout: `Name: ${name}\nGroup: procureflow-acme\n` });
+      }
+      if (args[0] === 'db' && args[1] === 'create') return fakeChild({ stdout: 'created\n' });
+    }
+    if (args[0] === 'whoami') return fakeChild({ stdout: 'operator\n' });
+    if (args[0] === 'env' && args[1] === 'ls') {
+      return fakeChild({ stdout: envLsPayload(args[2], omitEnv) });
+    }
+    if (args[0] === 'env' && args[1] === 'add') return fakeChild({ stdout: 'Created\n' });
+    if (args[0] === 'ls') {
+      return fakeChild({ stdout: JSON.stringify([{ uid: 'dpl_acme', url: 'procureflow-acme.vercel.app' }]) });
+    }
+    if (args[0] === 'redeploy') return fakeChild({ stdout: 'https://procureflow-acme-abc123.vercel.app\n' });
+    if (args[0] === 'inspect') {
+      return fakeChild({
+        stdout: `${JSON.stringify({
+          id: 'dpl_new',
+          url: 'procureflow-acme-abc123.vercel.app',
+          readyState: 'READY',
+          target: 'production'
+        })}\n`
+      });
+    }
+    throw new Error(`unexpected spawn ${command} ${args.join(' ')}`);
+  };
+}
+
+function sqliteOpener(sqlitePath, opens) {
+  return async function openDatabaseFn(_config, options = {}) {
+    const migrate = options.migrate !== false;
+    opens.push(migrate);
+    return openDatabase({
+      useTurso: false,
+      sqlitePath,
+      onVercel: false
+    }, { migrate });
+  };
+}
+
+describe('onboard:customer second run', () => {
+  test('all-installed re-run spawns no write commands and exits 0', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-onboard-installed-'));
+    const sqlitePath = path.join(dir, 'customer.db');
+    const installed = await runCustomerProvisionCli({
+      argv: [
+        '--with-org',
+        '--email', 'admin@acme.test',
+        '--password', 'choose-a-long-password',
+        '--name', 'Ada Admin'
+      ],
+      env: {
+        PROCUREMENT_DB_PATH: sqlitePath,
+        TURSO_DATABASE_URL: '',
+        TURSO_AUTH_TOKEN: ''
+      },
+      stdout: captureStreams().stdout,
+      stderr: captureStreams().stderr
+    });
+    assert.equal(installed, 0);
+
+    const calls = [];
+    const opens = [];
+    const link = {
+      existsSync: (file) => String(file).endsWith(`${path.sep}.vercel${path.sep}project.json`),
+      readFileSync: () => JSON.stringify({
+        projectId: 'prj_acme',
+        orgId: 'team_acme',
+        projectName: 'procureflow-acme'
+      })
+    };
+    const { stdout, stderr } = captureStreams();
+    const secret = installedShellEnv().TURSO_AUTH_TOKEN;
+    const code = await runOnboardCustomerCli({
+      argv: [
+        '--slug', 'acme',
+        '--apply',
+        '--email', 'admin@acme.test',
+        '--password', 'choose-a-long-password',
+        '--name', 'Ada Admin'
+      ],
+      env: installedShellEnv(),
+      cwd: '/tmp/linked-acme',
+      stdout,
+      stderr,
+      existsSync: link.existsSync,
+      readFileSync: link.readFileSync,
+      spawnFn: secondRunSpawn({ calls, previewExists: true }),
+      openDatabaseFn: sqliteOpener(sqlitePath, opens)
+    });
+    assert.equal(code, 0, `${stderr.text}\n${stdout.text}`);
+    assert.equal(calls.filter((call) => isWriteSpawn(call.args)).length, 0);
+    assert.equal(opens.some(Boolean), false);
+    assert.match(stdout.text, /already installed: Turso group procureflow-acme/);
+    assert.match(stdout.text, /already installed: database procureflow-acme/);
+    assert.match(stdout.text, /already installed: preview database procureflow-acme-preview/);
+    assert.match(stdout.text, /already installed: database token \(not re-minted\)/);
+    assert.match(stdout.text, /already installed: Vercel project procureflow-acme/);
+    assert.match(stdout.text, /already installed: schema/);
+    assert.match(stdout.text, /already installed: org skeleton/);
+    assert.match(stdout.text, /already installed: admin user/);
+    assert.match(stdout.text, /turso:customer \| skipped \(already installed\)/);
+    assert.match(stdout.text, /vercel:customer \| skipped \(already installed\)/);
+    assert.match(stdout.text, /schema \| skipped \(already installed\)/);
+    assert.match(stdout.text, /bootstrap-org \| skipped \(already installed\)/);
+    assert.match(stdout.text, /bootstrap-admin \| skipped \(already installed\)/);
+    assert.match(stdout.text, /smoke \| skipped \(not requested\)/);
+    assert.equal(stderr.text.includes(secret), false);
+    assert.equal(calls.some((call) => call.args.join(' ').includes(secret)), false);
+
+    const db = await openDatabase({ useTurso: false, sqlitePath, onVercel: false }, { migrate: false });
+    const users = await db.prepare('SELECT COUNT(*) AS n FROM users').get();
+    const departments = await db.prepare('SELECT COUNT(*) AS n FROM departments').get();
+    assert.equal(Number(users.n), 1);
+    assert.equal(Number(departments.n), 5);
+  });
+
+  test('dry-run of an installed customer reports the same detection and does not write', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-onboard-dry-'));
+    const sqlitePath = path.join(dir, 'customer.db');
+    const installed = await runCustomerProvisionCli({
+      argv: ['--with-org', '--email', 'admin@acme.test', '--password', 'choose-a-long-password'],
+      env: { PROCUREMENT_DB_PATH: sqlitePath, TURSO_DATABASE_URL: '', TURSO_AUTH_TOKEN: '' },
+      stdout: captureStreams().stdout,
+      stderr: captureStreams().stderr
+    });
+    assert.equal(installed, 0);
+    const calls = [];
+    const opens = [];
+    const { stdout, stderr } = captureStreams();
+    const code = await runOnboardCustomerCli({
+      argv: ['--slug', 'acme', '--email', 'admin@acme.test', '--password', 'choose-a-long-password'],
+      env: installedShellEnv(),
+      cwd: '/tmp/linked-acme',
+      stdout,
+      stderr,
+      existsSync: (file) => String(file).endsWith(`${path.sep}.vercel${path.sep}project.json`),
+      readFileSync: () => JSON.stringify({ projectName: 'procureflow-acme', projectId: 'prj', orgId: 'team' }),
+      spawnFn: secondRunSpawn({ calls, previewExists: true }),
+      openDatabaseFn: sqliteOpener(sqlitePath, opens)
+    });
+    assert.equal(code, 0, stderr.text);
+    assert.equal(calls.filter((call) => isWriteSpawn(call.args)).length, 0);
+    assert.equal(opens.some(Boolean), false);
+    assert.match(stdout.text, /already installed: schema/);
+    assert.match(stdout.text, /skipped \(already installed\)/);
+    assert.match(stdout.text, /dry-run — no Turso\/Vercel\/DB mutation/);
+  });
+
+  test('partially installed re-run writes only the missing steps', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-onboard-partial-'));
+    const sqlitePath = path.join(dir, 'customer.db');
+    const calls = [];
+    const opens = [];
+    const { stdout, stderr } = captureStreams();
+    const code = await runOnboardCustomerCli({
+      argv: [
+        '--slug', 'acme',
+        '--apply',
+        '--email', 'admin@acme.test',
+        '--password', 'choose-a-long-password'
+      ],
+      env: installedShellEnv(),
+      cwd: '/tmp/linked-acme',
+      stdout,
+      stderr,
+      existsSync: (file) => String(file).endsWith(`${path.sep}.vercel${path.sep}project.json`),
+      readFileSync: () => JSON.stringify({ projectName: 'procureflow-acme', projectId: 'prj', orgId: 'team' }),
+      spawnFn: secondRunSpawn({
+        calls,
+        previewExists: false,
+        omitEnv: { key: 'CRON_SECRET', target: 'preview' }
+      }),
+      openDatabaseFn: sqliteOpener(sqlitePath, opens)
+    });
+    assert.equal(code, 0, `${stderr.text}\n${stdout.text}`);
+    const writes = calls.filter((call) => isWriteSpawn(call.args)).map((call) => call.args);
+    const creates = writes.filter((args) => args[1] === 'create');
+    assert.deepEqual(creates, [['db', 'create', 'procureflow-acme-preview', '--group', 'procureflow-acme']]);
+    const adds = writes.filter((args) => args[0] === 'env' && args[1] === 'add');
+    assert.equal(adds.length, 1);
+    assert.equal(adds[0][2], 'CRON_SECRET');
+    assert.equal(adds[0][3], 'preview');
+    assert.equal(writes.some((args) => args[0] === 'redeploy'), true);
+    assert.equal(writes.some((args) => args[1] === 'tokens'), false);
+    assert.equal(writes.some((args) => args[0] === 'group'), false);
+    assert.equal(opens.some(Boolean), true);
+    const db = await openDatabase({ useTurso: false, sqlitePath, onVercel: false }, { migrate: false });
+    const users = await db.prepare('SELECT COUNT(*) AS n FROM users').get();
+    const departments = await db.prepare('SELECT COUNT(*) AS n FROM departments').get();
+    assert.equal(Number(users.n), 1);
+    assert.equal(Number(departments.n), 5);
+    assert.match(stdout.text, /schema \| done/);
+    assert.match(stdout.text, /bootstrap-org \| done/);
+    assert.match(stdout.text, /bootstrap-admin \| done/);
   });
 });
 

@@ -15,6 +15,7 @@ import path from 'node:path';
 import { currentFiscalYear } from './fiscalYear.js';
 import { pathToFileURL } from 'node:url';
 import { openDatabase } from './db.js';
+import { alreadyInstalledLine, readCustomerInstall } from './installState.js';
 import { formatMoney } from './money.js';
 import { assertCustomerDbConfig, runProvisionCli } from './provision.js';
 
@@ -342,28 +343,59 @@ export async function runBootstrapOrgCli({
   }
 
   if (!skipMigrate) {
-    const migrateArgv = [];
-    if (args.requireTurso) migrateArgv.push('--turso');
-    // Keep migrate output out of --json so the only stdout object is the org summary.
-    const migrateStdout = args.json ? { write() {} } : stdout;
-    const migrate = runMigrateFn || ((opts) => runProvisionCli({ command: 'migrate', ...opts }));
-    const migrateCode = await migrate({
-      argv: migrateArgv,
-      env,
-      stdout: migrateStdout,
-      stderr
-    });
-    if (migrateCode !== 0) return migrateCode;
+    let schemaInstalled = false;
+    try {
+      const peekConfig = assertCustomerDbConfig(env, { requireTurso: args.requireTurso });
+      const peek = await openDatabaseFn(peekConfig, { migrate: false });
+      const peeked = await readCustomerInstall(peek, {
+        departments: DEFAULT_ORG_DEPARTMENTS,
+        fiscalYear
+      });
+      schemaInstalled = peeked.schemaInstalled;
+    } catch (error) {
+      write(stderr, `${error?.message || error}\n`);
+      return 1;
+    }
+    if (schemaInstalled) {
+      if (!args.json) {
+        write(stdout, `${alreadyInstalledLine('schema')}\n`);
+      }
+    } else {
+      const migrateArgv = [];
+      if (args.requireTurso) migrateArgv.push('--turso');
+      // Keep migrate output out of --json so the only stdout object is the org summary.
+      const migrateStdout = args.json ? { write() {} } : stdout;
+      const migrate = runMigrateFn || ((opts) => runProvisionCli({
+        command: 'migrate',
+        openDatabaseFn,
+        ...opts
+      }));
+      const migrateCode = await migrate({
+        argv: migrateArgv,
+        env,
+        stdout: migrateStdout,
+        stderr
+      });
+      if (migrateCode !== 0) return migrateCode;
+    }
   }
 
   try {
     const dbConfig = assertCustomerDbConfig(env, { requireTurso: args.requireTurso });
-    const db = await openDatabaseFn(dbConfig, { migrate: true });
+    const db = await openDatabaseFn(dbConfig, { migrate: false });
     const result = await bootstrapOrgSkeleton(db, {
       fiscalYear,
       budgetCents,
       forceBudget: args.forceBudget
     });
+    const orgAlreadyInstalled = result.departments.inserted.length === 0
+      && result.departments.skipped.length === DEFAULT_ORG_DEPARTMENTS.length
+      && result.budgets.created.length === 0
+      && result.budgets.updated.length === 0;
+    result.alreadyInstalled = orgAlreadyInstalled;
+    if (orgAlreadyInstalled && !args.json) {
+      write(stdout, `${alreadyInstalledLine('org skeleton')}\n`);
+    }
     if (args.json) {
       write(stdout, `${JSON.stringify(result, null, 2)}\n`);
     } else {

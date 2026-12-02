@@ -15,10 +15,15 @@
  */
 
 import { reusedSessionSecretError } from './auth.js';
-import { customerShellGuardError, SECRET_SLUG_ENV } from './customerShellGuard.js';
+import { customerShellGuardError, previewDatabaseName, SECRET_SLUG_ENV } from './customerShellGuard.js';
+import { DEFAULT_ORG_DEPARTMENTS } from './bootstrapOrg.js';
+import { currentFiscalYear } from './fiscalYear.js';
+import { formatInstallSummary, readCustomerInstall } from './installState.js';
+import { assertCustomerDbConfig, tursoCredentialState } from './provision.js';
 import { runSmokeCli } from './smoke.js';
 import { runCustomerProvisionCli } from './provisionCustomer.js';
 import {
+  CUSTOMER_ENV_BINDINGS,
   CUSTOMER_ENV_KEYS,
   VERCEL_GITHUB_LIMIT,
   buildApplyPlan,
@@ -29,16 +34,19 @@ import {
 } from './vercelCustomer.js';
 import {
   WILL_MINT_PLACEHOLDER,
+  customerGroupName,
   defaultDatabaseName,
   normalizeLocation,
   parseMaxGroups,
   plannedTursoCommands,
+  probeTursoCustomerState,
   redactSecretTail,
   resolveCustomerIdentity,
   runTursoCustomerCli,
   tursoCustomerCliCode,
   tursoCustomerExports
 } from './tursoCustomer.js';
+import { probeVercelCustomerState } from './vercelCustomer.js';
 
 export const ONBOARD_CUSTOMER_HELP = `ProcureFlow customer onboard (Turso + Vercel + provision)
 
@@ -57,7 +65,11 @@ Usage:
                         override. Not a deployment variable.
   --project <name>      Override Vercel project name (passed to vercel:customer).
   --dry-run             Print the full planned sequence (default). Exit 0.
-                        Never calls Turso/Vercel/DB. Does not invent secrets.
+                        Reads names only (turso db show / group list, vercel
+                        env ls, schema tables, admin user) when those reads
+                        are available. Does not create, mint, migrate, or
+                        seed. Does not invent secrets. A missing CLI still
+                        prints the plan.
   --apply               Run Turso → ensure Vercel project + link → env push,
                         redeploy, and wait until Production is Ready → provision
                         in-process. Secrets minted by Turso are passed to later
@@ -254,8 +266,9 @@ export function resolveOnboardIdentity({ slug, db, project, baseUrl } = {}) {
   };
 }
 
-export function buildTursoArgv({ slug, db, location, maxGroups } = {}) {
+export function buildTursoArgv({ slug, db, location, maxGroups, rotate = false } = {}) {
   const argv = ['--slug', slug, '--apply'];
+  if (rotate) argv.push('--rotate');
   if (asTrimmed(db)) argv.push('--db', asTrimmed(db));
   if (asTrimmed(location)) argv.push('--location', asTrimmed(location));
   if (maxGroups != null && asTrimmed(maxGroups) !== '') {
@@ -404,7 +417,8 @@ export function formatOnboardDryRun({
   env = process.env,
   rotate = false,
   location = null,
-  maxGroups = null
+  maxGroups = null,
+  detection = null
 } = {}) {
   const steps = plannedOnboardSteps({
     slug, dbName, projectName, withOrg, smoke, email, name, baseUrl, location, maxGroups
@@ -416,9 +430,13 @@ export function formatOnboardDryRun({
   const adminLine = email
     ? `First admin:    ${name ? `${name} <${email}>` : email}`
     : 'First admin:    (none — pass --email and --password on --apply)';
+  const detectionLines = detection?.lines?.length
+    ? ['Detection (read-only, no writes):', ...detection.lines.map((line) => `  ${line}`), '']
+    : [];
   const lines = [
     'ProcureFlow customer onboard (dry-run — no Turso/Vercel/DB mutation)',
     '',
+    ...detectionLines,
     `Customer slug:  ${slug}`,
     `Database name:  ${dbName}`,
     `Vercel project: ${projectName}`,
@@ -595,6 +613,141 @@ function identityErrorMessage(identity) {
   );
 }
 
+function childCode(result) {
+  if (result && typeof result === 'object' && typeof result.code === 'number') return result.code;
+  return result;
+}
+
+function labeledStep(result, fallback) {
+  if (result && typeof result === 'object' && result.step === 'skipped') {
+    return 'skipped (already installed)';
+  }
+  if (result && typeof result === 'object' && result.step === 'failed') return 'failed';
+  if (typeof result === 'number' && result !== 0) return 'failed';
+  return fallback;
+}
+
+function vercelNamesComplete(detection) {
+  if (!detection?.available || !detection.linked) return false;
+  return CUSTOMER_ENV_BINDINGS.every((binding) => (
+    detection.namesByTarget?.[binding.target]?.has(binding.key)
+  ));
+}
+
+export async function detectOnboardInstall({
+  slug,
+  dbName,
+  projectName,
+  env = {},
+  cwd = process.cwd(),
+  spawnFn,
+  existsSync,
+  readFileSync,
+  openDatabaseFn,
+  withOrg = true,
+  email = null,
+  smoke = false
+} = {}) {
+  const groupName = customerGroupName(slug);
+  const previewName = previewDatabaseName(dbName);
+  const turso = await probeTursoCustomerState({
+    spawnFn,
+    cwd,
+    env,
+    dbName,
+    groupName,
+    previewDbName: previewName
+  });
+  const vercel = await probeVercelCustomerState({
+    spawnFn,
+    cwd,
+    env,
+    projectName,
+    existsSync,
+    readFileSync
+  });
+  let dbState = null;
+  if (typeof openDatabaseFn === 'function' && tursoCredentialState(env) === 'complete') {
+    try {
+      const config = assertCustomerDbConfig(env);
+      const db = await openDatabaseFn(config, { migrate: false });
+      dbState = await readCustomerInstall(db, {
+        departments: DEFAULT_ORG_DEPARTMENTS,
+        fiscalYear: currentFiscalYear(env)
+      });
+    } catch {
+      dbState = null;
+    }
+  }
+  const lines = [];
+  if (!turso.available) {
+    lines.push('turso:customer: not read (CLI unavailable)');
+  } else {
+    lines.push(turso.groupExists
+      ? `already installed: Turso group ${groupName}`
+      : `Turso group ${groupName}: not installed`);
+    lines.push(turso.databaseExists
+      ? `already installed: database ${dbName}`
+      : `database ${dbName}: not installed`);
+    lines.push(turso.previewExists
+      ? `already installed: preview database ${previewName}`
+      : `preview database ${previewName}: not installed`);
+    if (turso.tokenReused) lines.push('already installed: database token (not re-minted)');
+  }
+  if (!vercel.available) {
+    lines.push('vercel:customer: not read (CLI unavailable)');
+  } else if (vercelNamesComplete(vercel)) {
+    lines.push(`already installed: Vercel project ${projectName}`);
+    lines.push('already installed: Vercel env names');
+  } else {
+    lines.push(`Vercel project ${projectName}: ${vercel.linked ? 'linked, env incomplete' : 'not linked'}`);
+  }
+  if (!dbState) {
+    lines.push('schema: not checked (no database credentials in this shell)');
+  } else {
+    lines.push(dbState.schemaInstalled ? 'already installed: schema' : 'schema: not installed');
+    lines.push(dbState.orgInstalled ? 'already installed: org skeleton' : 'org skeleton: not installed');
+    lines.push(dbState.adminInstalled ? 'already installed: admin user' : 'admin user: not installed');
+  }
+
+  const tursoInstalled = Boolean(
+    turso.available && turso.groupExists && turso.databaseExists && turso.previewExists && turso.tokenReused
+  );
+  const rows = [
+    {
+      step: 'turso:customer',
+      status: !turso.available ? 'not checked' : (tursoInstalled ? 'skipped (already installed)' : 'would run')
+    },
+    {
+      step: 'vercel:customer',
+      status: !vercel.available
+        ? 'not checked'
+        : (vercelNamesComplete(vercel) ? 'skipped (already installed)' : 'would run')
+    },
+    {
+      step: 'schema',
+      status: !dbState ? 'not checked' : (dbState.schemaInstalled ? 'skipped (already installed)' : 'would run')
+    },
+    {
+      step: 'bootstrap-org',
+      status: !withOrg
+        ? 'skipped (not requested)'
+        : (!dbState ? 'not checked' : (dbState.orgInstalled ? 'skipped (already installed)' : 'would run'))
+    },
+    {
+      step: 'bootstrap-admin',
+      status: !email
+        ? 'skipped (not requested)'
+        : (!dbState ? 'not checked' : (dbState.adminInstalled ? 'skipped (already installed)' : 'would run'))
+    },
+    {
+      step: 'smoke',
+      status: smoke ? 'would run' : 'skipped (not requested)'
+    }
+  ];
+  return { lines, rows, turso, vercel, dbState };
+}
+
 export async function runOnboardCustomerCli({
   argv = [],
   env = process.env,
@@ -608,7 +761,8 @@ export async function runOnboardCustomerCli({
   runTursoFn = runTursoCustomerCli,
   runVercelFn = runVercelCustomerCli,
   runProvisionFn = runCustomerProvisionCli,
-  runSmokeFn = runSmokeCli
+  runSmokeFn = runSmokeCli,
+  openDatabaseFn
 } = {}) {
   const args = parseOnboardCustomerArgs(argv);
   if (args.help) {
@@ -709,7 +863,22 @@ export async function runOnboardCustomerCli({
   };
 
   if (!args.apply) {
-    write(stdout, formatOnboardDryRun(reportOpts));
+    const detection = await detectOnboardInstall({
+      slug,
+      dbName,
+      projectName,
+      env,
+      cwd,
+      spawnFn,
+      existsSync,
+      readFileSync,
+      openDatabaseFn,
+      withOrg,
+      email: args.email,
+      smoke: args.smoke
+    });
+    write(stdout, formatOnboardDryRun({ ...reportOpts, detection }));
+    write(stdout, formatInstallSummary(detection.rows));
     if (args.json) {
       write(stdout, `${JSON.stringify(buildOnboardJsonSummary({
         mode: 'dry-run',
@@ -721,11 +890,15 @@ export async function runOnboardCustomerCli({
 
   write(stdout, `Onboarding ${slug} (Turso → Vercel project → env → provision${args.smoke ? ' → smoke' : ''})…\n`);
 
+  const summary = [];
+  const writeSummary = () => write(stdout, formatInstallSummary(summary));
+
   const tursoArgv = buildTursoArgv({
     slug,
     db: args.db || dbName,
     location: args.location,
-    maxGroups: args.maxGroups
+    maxGroups: args.maxGroups,
+    rotate: args.rotate
   });
   const tursoResult = await runTursoFn({
     argv: tursoArgv,
@@ -738,7 +911,14 @@ export async function runOnboardCustomerCli({
     returnResult: true
   });
   const tursoCode = tursoCustomerCliCode(tursoResult);
-  if (tursoCode !== 0) return tursoCode;
+  summary.push({
+    step: 'turso:customer',
+    status: labeledStep(tursoResult, tursoCode === 0 ? 'done' : 'failed')
+  });
+  if (tursoCode !== 0) {
+    writeSummary();
+    return tursoCode;
+  }
 
   const minted = tursoCustomerExports(tursoResult);
   const enrichedEnv = enrichEnvWithTursoExports(env, minted, { slug });
@@ -760,7 +940,7 @@ export async function runOnboardCustomerCli({
     rotate: args.rotate,
     db: dbName
   });
-  const vercelCode = await runVercelFn({
+  const vercelResult = await runVercelFn({
     argv: vercelArgv,
     env: enrichedEnv,
     stdout,
@@ -768,10 +948,17 @@ export async function runOnboardCustomerCli({
     cwd,
     spawnFn,
     existsSync,
-    readFileSync
+    readFileSync,
+    returnResult: true
+  });
+  const vercelCode = childCode(vercelResult);
+  summary.push({
+    step: 'vercel:customer',
+    status: labeledStep(vercelResult, vercelCode === 0 ? 'done' : 'failed')
   });
   if (vercelCode !== 0) {
     write(stderr, formatVercelLinkStop({ slug, projectName }));
+    writeSummary();
     return vercelCode;
   }
 
@@ -783,13 +970,36 @@ export async function runOnboardCustomerCli({
     baseUrl
   });
   const provisionEnv = { ...enrichedEnv, BASE_URL: baseUrl };
-  const provisionCode = await runProvisionFn({
+  const provisionResult = await runProvisionFn({
     argv: provisionArgv,
     env: provisionEnv,
     stdout,
-    stderr
+    stderr,
+    openDatabaseFn,
+    returnResult: true
   });
-  if (provisionCode !== 0) return provisionCode;
+  const provisionCode = childCode(provisionResult);
+  if (provisionResult && Array.isArray(provisionResult.steps)) {
+    summary.push(...provisionResult.steps);
+  } else {
+    summary.push({ step: 'schema', status: provisionCode === 0 ? 'done' : 'failed' });
+    summary.push({
+      step: 'bootstrap-org',
+      status: withOrg
+        ? (provisionCode === 0 ? 'done' : 'failed')
+        : 'skipped (not requested)'
+    });
+    summary.push({
+      step: 'bootstrap-admin',
+      status: args.email
+        ? (provisionCode === 0 ? 'done' : 'failed')
+        : 'skipped (not requested)'
+    });
+  }
+  if (provisionCode !== 0) {
+    writeSummary();
+    return provisionCode;
+  }
 
   let smoked = false;
   if (args.smoke) {
@@ -804,8 +1014,15 @@ export async function runOnboardCustomerCli({
       stdout,
       stderr
     });
-    if (smokeCode !== 0) return smokeCode;
+    if (smokeCode !== 0) {
+      summary.push({ step: 'smoke', status: 'failed' });
+      writeSummary();
+      return smokeCode;
+    }
     smoked = true;
+    summary.push({ step: 'smoke', status: 'done' });
+  } else {
+    summary.push({ step: 'smoke', status: 'skipped (not requested)' });
   }
 
   write(stdout, formatOnboardApplyReport({
@@ -816,6 +1033,7 @@ export async function runOnboardCustomerCli({
     withOrg,
     smoked
   }));
+  writeSummary();
 
   if (args.json) {
     write(stdout, `${JSON.stringify(buildOnboardJsonSummary({

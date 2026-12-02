@@ -20,6 +20,8 @@ npm run onboard:customer -- --slug acme --apply \
 
 **Stepped path (explicit/advanced):** `npm run turso:customer -- --apply` → `npm run vercel:customer -- --apply` (ensure + link + env) → `provision:customer -- --with-org` → smoke → first login. Same sequence as the orchestrator; use it when you need to re-run one step.
 
+**Re-run (already installed):** the same commands are safe to run again. Each step reads names only — `turso group list` and `turso db show`, `vercel env ls` (names, not values), the schema table list, and whether an admin user already exists — and prints `already installed: <thing>` instead of creating it again. A shell that already holds this customer's database token is reused. Nothing is minted or overwritten unless you pass `--rotate`. A database that already has users or org data is not seeded. The orchestrator ends with a summary (`done`, `skipped (already installed)`, or `failed`) and exits 0 when every requested step is already installed. Dry-run prints that same detection and does not write. `npm run bootstrap-admin` on a database that already has a user still exits 2; `onboard:customer` and `provision:customer` skip that call.
+
 | Next | Where |
 | --- | --- |
 | **Deploy and operations manual** (procedure, SSO, audit, offboard) | **[DEPLOY_MANUAL.md](DEPLOY_MANUAL.md)** |

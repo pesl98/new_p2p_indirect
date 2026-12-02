@@ -314,21 +314,25 @@ describe('vercel:customer CLI (no live Vercel)', () => {
     assert.match(stderr.text, /--slug is required/);
   });
 
-  test('dry-run with an empty shell prints the per-environment plan and does not spawn', async () => {
-    let spawned = false;
+  test('dry-run with an empty shell prints the per-environment plan and does not write', async () => {
+    const calls = [];
     const { stdout, stderr } = captureStreams();
     const code = await runVercelCustomerCli({
       argv: ['--slug', 'acme'],
       env: {},
+      cwd: '/tmp/unlinked-acme',
       stdout,
       stderr,
-      spawnFn() {
-        spawned = true;
-        return fakeChild();
+      existsSync: () => false,
+      spawnFn(_command, args) {
+        calls.push([...args]);
+        if (args[0] === 'whoami') return fakeChild({ stdout: 'operator\n' });
+        if (args[0] === 'env' && args[1] === 'ls') return fakeChild({ stdout: 'No Environment Variables found\n' });
+        return fakeChild({ exitCode: 1, stderr: 'unexpected\n' });
       }
     });
     assert.equal(code, 0, stderr.text);
-    assert.equal(spawned, false);
+    assert.equal(calls.some((args) => args[0] === 'link' || (args[0] === 'env' && args[1] === 'add') || args[0] === 'redeploy' || args[0] === 'deploy'), false);
     assert.match(stdout.text, /TURSO_AUTH_TOKEN\s+unset/);
     assert.match(stdout.text, /SESSION_SECRET\s+unset/);
     assert.match(stdout.text, /minted separately for Production and Preview/);
@@ -473,22 +477,26 @@ describe('vercel:customer CLI (no live Vercel)', () => {
     assert.match(stderr.text, /never seeds/);
   });
 
-  test('dry-run prints Production+Preview checklist and commands without spawning', async () => {
-    let spawned = false;
+  test('dry-run prints Production+Preview checklist and commands without writing', async () => {
+    const calls = [];
     const env = readyEnv();
     const { stdout, stderr } = captureStreams();
     const code = await runVercelCustomerCli({
       argv: ['--slug', 'acme'],
       env,
+      cwd: '/tmp/unlinked-acme',
       stdout,
       stderr,
-      spawnFn() {
-        spawned = true;
-        return fakeChild();
+      existsSync: () => false,
+      spawnFn(_command, args) {
+        calls.push([...args]);
+        if (args[0] === 'whoami') return fakeChild({ stdout: 'operator\n' });
+        if (args[0] === 'env' && args[1] === 'ls') return fakeChild({ stdout: 'No Environment Variables found\n' });
+        return fakeChild({ exitCode: 1, stderr: 'unexpected\n' });
       }
     });
     assert.equal(code, 0, stderr.text);
-    assert.equal(spawned, false);
+    assert.equal(calls.some((args) => args.includes('--force') || (args[0] === 'env' && args[1] === 'add') || args[0] === 'redeploy' || args[0] === 'deploy'), false);
     assert.match(stdout.text, /dry-run — no Vercel mutation/);
     assert.match(stdout.text, /Customer slug:  acme/);
     assert.match(stdout.text, /Project name:   procureflow-acme/);
@@ -516,7 +524,7 @@ describe('vercel:customer CLI (no live Vercel)', () => {
     assert.match(stdout.text, /vercel inspect <new-deployment-url-or-id> --json/);
     assert.match(stdout.text, /VERCEL_READY_TIMEOUT_MS/);
     assert.match(stdout.text, /waits for Production Ready|until readyState is READY/);
-    assert.match(stdout.text, /Dry-run does not call Vercel/);
+    assert.match(stdout.text, /Dry-run reads env names only and does not write/);
     assert.match(stdout.text, /npm run vercel:customer -- --slug acme --apply/);
     assert.match(stdout.text, /BASE_URL=https:\/\/procureflow-acme\.vercel\.app npm run smoke/);
     assert.doesNotMatch(stdout.text, /tok_test_secret_value/);
@@ -1185,7 +1193,7 @@ describe('helpers', () => {
     assert.match(text, /--apply/);
     assert.match(text, /Does not create a Turso database/);
     assert.match(text, /vercel inspect <new-deployment-url-or-id> --json/);
-    assert.match(text, /Dry-run does not call Vercel/);
+    assert.match(text, /Dry-run reads env names only and does not write/);
   });
 
   test('readLinkedProject and project-add reuse detection', () => {
@@ -1296,7 +1304,7 @@ describe('helpers', () => {
       }
     });
     assert.equal(ok, 0, accepted.stderr.text);
-    assert.equal(spawned, false);
+    assert.equal(accepted.stdout.text.includes(token), false);
     assert.equal(accepted.stderr.text.includes(token), false);
 
     spawned = false;
@@ -1843,7 +1851,7 @@ describe('minted portal, cron, and webhook secrets', () => {
       }
     });
     assert.equal(code, 0, stderr.text);
-    assert.equal(spawned, false);
+    assert.equal(spawned, true);
     for (const key of APP_KEYS) {
       for (const target of ['production', 'preview']) {
         assert.match(

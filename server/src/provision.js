@@ -279,6 +279,18 @@ function write(stream, text) {
   if (typeof stream.write === 'function') stream.write(text);
 }
 
+/** True when a seed would overwrite something a customer install already wrote. */
+async function databaseHasCustomerData(db) {
+  const health = await collectDbHealth(db);
+  if (health.userCount > 0) return true;
+  for (const table of ['departments', 'suppliers', 'catalog_items', 'purchase_requisitions']) {
+    if (!health.tables.includes(table)) continue;
+    const row = await db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get();
+    if (asCount(row) > 0) return true;
+  }
+  return false;
+}
+
 export async function runProvisionCli({
   command,
   argv = [],
@@ -324,6 +336,15 @@ export async function runProvisionCli({
   try {
     const config = assertCustomerDbConfig(env, { requireTurso: args.requireTurso });
     if (command === 'migrate' && args.seed) {
+      const peek = await openDatabaseFn(config, { migrate: false });
+      const occupied = await databaseHasCustomerData(peek);
+      if (occupied) {
+        write(
+          stderr,
+          'already installed: database already has users or org data. db:migrate --seed was not run.\n'
+        );
+        return 1;
+      }
       await runSeedFn(env);
     }
     const db = await openDatabaseFn(config, {

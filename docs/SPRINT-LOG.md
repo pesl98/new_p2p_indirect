@@ -93,6 +93,7 @@ These merged feature PRs are context, not part of the daily program. The log bel
 | — | 2026-12-01 | Docs-only record of #113 as merged | [#114](https://github.com/pesl98/new_p2p_indirect/pull/114) | Record the per-environment secrets sprint as merged | `2eb185e22508594cc707d7b05ac1ea8fd49db000` | merged |
 | — | 2026-12-01 | Dependabot: @vercel/functions 3.11.4 | [#111](https://github.com/pesl98/new_p2p_indirect/pull/111) | Bump @vercel/functions from 3.10.6 to 3.11.4 | `b7b00b3630ee790d1fc92ff7e8a7cce1af00ea40` | merged |
 | — | 2026-12-01 | Deploy 1: mint `PORTAL_TOKEN_SECRET`, `CRON_SECRET`, and `WEBHOOK_SIGNING_SECRET` per environment in `vercel:customer` | [#115](https://github.com/pesl98/new_p2p_indirect/pull/115) | Mint portal, cron, and webhook secrets in vercel:customer | `5344c76ec27af8ad2d2185ead3f663dd5cad4ca1` | merged |
+| — | 2026-12-02 | Re-running onboard against an installed customer is a reported no-op | (opened with this change) | Deploy 1: installed-detection no-op re-run | | done |
 
 ## Sprint 1 — Full authorization rewrite
 
@@ -954,4 +955,36 @@ No new required deployment environment variable. No production database, Vercel 
 ### Also recorded
 
 Docs PR #114 squash-merged 2026-12-01 as `2eb185e22508594cc707d7b05ac1ea8fd49db000`. Dependabot #111 (`@vercel/functions` 3.11.4) squash-merged 2026-12-01 as `b7b00b3630ee790d1fc92ff7e8a7cce1af00ea40`.
+
+## Deploy 1: installed-detection no-op re-run
+
+**Date:** 2026-12-02
+
+**Goal:** Re-running `onboard:customer` (and `turso:customer`, `vercel:customer`, `bootstrap-org`, `provision:customer`) against an already-installed customer is a reported no-op.
+
+**PR:** PR_URL_PLACEHOLDER
+
+**Merge SHA:** (not merged)
+
+**Status:** done. Waiting on Architect and Peter review.
+
+### What changed
+
+- A second run reads names only: `turso group list` and `turso db show`, `vercel env ls` (names, not values), the schema table list in `sqlite_master`, and whether a user already exists. Each thing that is already present prints `already installed: …` and is not created again.
+- `turso:customer --apply` does not call `turso db tokens create` when the shell already holds this database's token. `--rotate` is the only way that command mints a replacement token. `SESSION_SECRET` already in the shell is still reused.
+- `vercel:customer --apply` still leaves an existing env name untouched unless `--rotate` (that remains the only path that passes `--force`). When every name is already set and the project is already linked, it does not redeploy. #103 shell guard and `redactSecrets` are unchanged.
+- `provision:customer` and `bootstrap-org` skip schema apply when the expected tables are already present, and skip the org skeleton when the five cost centers and their fiscal-year budgets are already present. An existing admin user is skipped with exit 0. `bootstrap-admin` itself still exits 2 if any user exists, so it will not add a second admin.
+- `db:migrate --seed` does not run the seed when the database already has users or org data. `onboard:customer` and `provision:customer` still refuse `--seed`.
+- The orchestrator prints a summary of `done`, `skipped (already installed)`, `skipped (not requested)`, or `failed`, and exits 0 when nothing failed. Dry-run prints the same detection and does not write.
+- No new required environment variable. `vercel.json` was not changed (no cron, no `regions`).
+
+### Existing deploys
+
+No production database, Vercel env, or Turso database is touched by this change. The running app is unchanged. An existing customer stays as it is until an operator re-runs the install commands, which now skip work that is already done.
+
+### Tests
+
+`server/src/onboardCustomer.test.js` covers an all-installed re-run (exit 0, no write command spawned, schema and admin left as they were) and a partial re-run (only the missing preview database, the missing env name, schema, org, and admin run). `server/src/provision.test.js` covers `db:migrate --seed` refusing a database that already has a user. `server/src/provisionCustomer.test.js` covers a second provision exiting 0 without a second admin. `server/src/customerShellGuard.test.js` still refuses another customer's shell before any write.
+
+`npm test`: 866 passing. Client production build succeeded. `npm audit --omit=dev --audit-level=high` (root and `client`) reported 0 vulnerabilities.
 

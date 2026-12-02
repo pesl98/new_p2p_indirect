@@ -37,10 +37,11 @@ Checklist:
 
 - [x] Offboard dumps the production database outside the git checkout before destroy, and removes the per-environment list (#105).
 - [x] One Turso group `procureflow-<slug>` and databases `procureflow-<slug>` and `procureflow-<slug>-preview` in that group (#107).
+- [x] Installed-detection no-op re-run. A second `onboard:customer` (and `turso:customer`, `vercel:customer`, `bootstrap-org`, `provision:customer`) against an already-installed customer reads names only (`turso group list` / `turso db show`, `vercel env ls` names only, the schema table list, the existing admin user). It prints `already installed: …`, skips creates, does not mint or overwrite a secret unless `--rotate`, does not seed a database that already has users or org data, prints a step summary, and exits 0 when every requested step is already installed. Dry-run reports the same detection and does not write.
 
 ## Still open
 
 - A fleet region in `vercel.json` and a hard-coded Turso group location. No location is hard-coded.
-- Session payload fields beyond the current cookie, installed-detection no-op re-run, and provision-before-deploy. Those are not this checklist.
+- Session payload fields beyond the current cookie, and provision-before-deploy. Those are not this checklist.
 
 See [DEPLOY_MANUAL.md](DEPLOY_MANUAL.md), [CUSTOMER_ONBOARDING.md](CUSTOMER_ONBOARDING.md), and [SYSTEM_MANUAL.md](SYSTEM_MANUAL.md).
