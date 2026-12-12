@@ -43,7 +43,7 @@
     "better-sqlite3": "^13.2.0"
   },
   "devDependencies": {
-    "concurrently": "^10.0.7"
+    "concurrently": "^10.1.0"
   },
   "overrides": {
     "cross-spawn": "7.1.2"
